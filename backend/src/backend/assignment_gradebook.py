@@ -1,0 +1,150 @@
+"""Assignment-wide grade reconciliation. Confirmed records are never rewritten."""
+
+from collections import defaultdict
+import csv
+import io
+from uuid import uuid4
+
+from .schemas_v2 import V2Error, digest
+from .storage import Store, now
+
+
+class AssignmentGradebook:
+    def __init__(self, service):
+        self.service, self.store, self.db = service, service.store, service.db
+        with self.store.transaction():
+            self.db.execute("""CREATE TABLE IF NOT EXISTS assignment_gradebook_choices (
+                id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL, root_id TEXT NOT NULL,
+                task_id TEXT NOT NULL, candidates_hash TEXT NOT NULL, reason TEXT NOT NULL, chosen_at TEXT NOT NULL
+            )""")
+            self.db.execute("CREATE INDEX IF NOT EXISTS gradebook_choice_assignment ON assignment_gradebook_choices (assignment_id, root_id)")
+
+    @staticmethod
+    def lineage_error():
+        return V2Error("GRADEBOOK_HISTORY_INCONSISTENT", "提交关系或确认记录不完整，无法安全汇总此作业成绩")
+
+    def _rows(self, assignment_id):
+        # Request only metadata; a class export or listing never scans student text in Python.
+        source = self.db.execute("""
+            SELECT t.id, COALESCE(json_extract(t.body, '$.parent_id'), json_extract(v.body, '$.previous_task_id')),
+                   json_extract(t.body, '$.submission_label'), json_extract(t.body, '$.status'),
+                   json_extract(t.body, '$.created_at'), COALESCE(json_extract(v.body, '$.version_no'), 1),
+                   b.id, json_extract(b.body, '$.name'), r.id,
+                   json_extract(r.body, '$.confirmed_at'), json_extract(r.body, '$.task.review.total')
+            FROM task_contexts c JOIN tasks t ON t.id = c.task_id
+            LEFT JOIN learning_revisions v ON v.id = t.id
+            LEFT JOIN v2_batch_items i ON i.current_task_id = t.id
+            LEFT JOIN v2_batches b ON b.id = i.batch_id
+            LEFT JOIN records r ON r.task_id = t.id
+            WHERE json_extract(c.body, '$.assignment_id') = ? ORDER BY t.rowid DESC
+        """, (assignment_id,))
+        jobs, children, roots = {}, defaultdict(list), []
+        for task, parent, label, status, added, version, batch, batch_name, record, confirmed, score in source:
+            if status == "confirmed" and (not record or not confirmed or score is None):
+                raise self.lineage_error()
+            jobs[task] = {"parent": parent, "label": label, "status": status, "created_at": added, "revision": version,
+                          "batch_id": batch, "batch_name": batch_name, "record_id": record, "confirmed_at": confirmed, "total": score}
+            if parent:
+                children[parent].append(task)
+            else:
+                roots.append(task)
+
+        choices = {}
+        for row in self.db.execute("""SELECT root_id, id, task_id, candidates_hash, reason, chosen_at
+                FROM assignment_gradebook_choices WHERE assignment_id=? ORDER BY rowid""", (assignment_id,)):
+            root, identifier, task, fingerprint, reason, chosen = row
+            choices[root] = {"id": identifier, "task_id": task, "candidates_hash": fingerprint, "reason": reason, "chosen_at": chosen}
+
+        rows, visited = [], 0
+        for root in roots:
+            order, stack = [], [root]
+            while stack:
+                task = stack.pop()
+                order.append(task)
+                stack.extend(children[task])
+            visited += len(order)
+            candidates, heads, has_confirmed_descendant = [], [], set()
+            batch = next((jobs[task] for task in order if jobs[task]["batch_id"]), None)
+            for task in reversed(order):
+                job = jobs[task]
+                brief = {"task_id": task, "revision": job["revision"], "status": job["status"], "created_at": job["created_at"]}
+                if not children[task]:
+                    heads.append(brief)
+                if job["status"] == "confirmed" and task not in has_confirmed_descendant:
+                    candidates.append({**brief, **{k: job[k] for k in ("record_id", "confirmed_at", "total")}})
+                if job["parent"] and (job["status"] == "confirmed" or task in has_confirmed_descendant):
+                    has_confirmed_descendant.add(job["parent"])
+            candidates.sort(key=lambda item: (item["revision"], item["task_id"]))
+            heads.sort(key=lambda item: (item["revision"], item["task_id"]))
+            fingerprint = digest([candidate["record_id"] for candidate in candidates])
+            previous = choices.get(root)
+            choice = previous if len(candidates) > 1 and previous and previous["candidates_hash"] == fingerprint else None
+            selected = candidates[0] if len(candidates) == 1 else next(
+                (candidate for candidate in candidates if choice and candidate["task_id"] == choice["task_id"]), None)
+            rows.append({"root_id": root, "submission_label": jobs[root]["label"] or root[:8], "attempt_count": len(order),
+                         "source": "batch" if batch else "single", "batch_name": batch["batch_name"] if batch else None,
+                         "state": "ready" if selected else "conflict" if candidates else "pending", "selected": selected,
+                         "candidates": candidates, "heads": heads, "choice": choice,
+                         "selection_version": digest([fingerprint, previous["id"] if previous else None])})
+        if visited != len(jobs):
+            raise self.lineage_error()
+        return rows
+
+    def _snapshot(self, assignment_id):
+        assignment = self.service.get("assignments", assignment_id)
+        rows = self._rows(assignment_id)
+        counts = {state: sum(row["state"] == state for row in rows) for state in ("ready", "pending", "conflict")}
+        return assignment, rows, counts, digest([assignment_id, rows])
+
+    def list(self, assignment_id, status, limit, offset):
+        with self.store._snapshot():
+            _, rows, counts, version = self._snapshot(assignment_id)
+            filtered = rows if status == "all" else [row for row in rows if row["state"] == status]
+            return {"items": filtered[offset:offset + limit], "filtered_total": len(filtered), "total": len(rows),
+                    "counts": counts, "version": version}
+
+    def select(self, assignment_id, root_id, body):
+        with self.store.transaction():
+            self.service.get("assignments", assignment_id)
+            row = next((r for r in self._rows(assignment_id) if r["root_id"] == root_id), None)
+            if row is None:
+                raise V2Error("NOT_FOUND", "此作业没有这条原提交", 404)
+            if row["selection_version"] != body["version"]:
+                raise V2Error("GRADEBOOK_CHANGED", "候选成绩或人工选择已变化，请刷新总账")
+            if len(row["candidates"]) < 2 or not any(c["task_id"] == body["task_id"] for c in row["candidates"]):
+                raise V2Error("INVALID_GRADEBOOK_SELECTION", "只能从当前分叉中的已确认候选成绩选择", 422)
+            reason = body["reason"].strip()
+            self.service.nonblank(reason)
+            token = str(uuid4())
+            self.db.execute("INSERT INTO assignment_gradebook_choices VALUES (?,?,?,?,?,?,?)", (
+                token, assignment_id, root_id, body["task_id"], digest([c["record_id"] for c in row["candidates"]]), reason, now()))
+            return {"choice_id": token}
+
+    def export(self, assignment_id, expected_version):
+        with self.store._snapshot():
+            assignment, rows, counts, version = self._snapshot(assignment_id)
+            if expected_version != version:
+                raise V2Error("GRADEBOOK_CHANGED", "作业成绩总账已更新，请刷新后重新下载")
+            if not counts["ready"]:
+                raise V2Error("NO_CONFIRMED_RECORDS", "暂无可导出的已确定成绩")
+            definition = self.service.get("rubric_versions", assignment["rubric_version_id"])["definition"]
+            out = io.StringIO(newline="")
+            out.write("\ufeff")
+            writer, safe = csv.writer(out), Store._csv_text
+            writer.writerow(["匿名提交号", "原提交编号", "来源批次", "采用稿次", "采用任务编号", "量表版本",
+                             *[safe(d["name"]) for d in definition["dimensions"]], "总分", "确认记录编号", "确认时间"])
+            for row in rows:
+                if not (selected := row["selected"]):
+                    continue
+                confirmed = self.store.export_task(selected["task_id"])
+                task = confirmed["task"]
+                if task["rubric_version_id"] != assignment["rubric_version_id"] or task["assignment_id"] != assignment_id:
+                    raise self.lineage_error()
+                grade = task["review"]
+                scores = {d["dimension_id"]: d["score"] for d in grade["dimensions"]}
+                if set(scores) != {d["id"] for d in definition["dimensions"]}:
+                    raise self.lineage_error()
+                writer.writerow([safe(row["submission_label"]), row["root_id"], safe(row["batch_name"] or ""), selected["revision"],
+                                 selected["task_id"], task["rubric_version_id"], *[scores[d["id"]] for d in definition["dimensions"]],
+                                 grade["total"], selected["record_id"], selected["confirmed_at"]])
+            return out.getvalue(), counts["ready"], len(rows) - counts["ready"]

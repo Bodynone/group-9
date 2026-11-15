@@ -4,9 +4,11 @@ from fastapi import APIRouter, Header, Query
 from fastapi.responses import Response
 import base64
 from pathlib import PurePath
+from typing import Literal
 from pydantic import Field, StrictBool, StrictInt
 
 from .evaluation import Evaluations
+from .assignment_gradebook import AssignmentGradebook
 from .schemas_v2 import BatchCreate, ReviewProgress, StrictModel, TaskCreate, Versions, V2Error, canonical
 
 
@@ -68,14 +70,37 @@ class EvidenceReview(StrictModel):
     note: str = Field(min_length=1, max_length=10000)
 
 
+class GradebookSelection(StrictModel):
+    task_id: str = Field(min_length=1, max_length=100)
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+    reason: str = Field(min_length=1, max_length=1000)
+
+
 def install(app, learning, runner, provider):
     router = APIRouter(prefix="/api/v3")
     evaluations = Evaluations(learning)
+    gradebook = AssignmentGradebook(learning.service)
     app.state.evaluations = evaluations
 
     def ensure_model():
         if not app.state.settings.api_key:
             raise V2Error("MODEL_NOT_CONFIGURED", "模型尚未配置", 503)
+
+    @router.get("/assignments/{identifier}/gradebook")
+    def list_gradebook(identifier: str, status: Literal["all", "ready", "pending", "conflict"] = "all",
+                       limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0)):
+        return gradebook.list(identifier, status, limit, offset)
+
+    @router.post("/assignments/{identifier}/gradebook/{root_id}/selection", status_code=201)
+    def select_gradebook(identifier: str, root_id: str, body: GradebookSelection):
+        return gradebook.select(identifier, root_id, body.model_dump())
+
+    @router.get("/assignments/{identifier}/gradebook/export-csv")
+    def export_gradebook(identifier: str, version: str = Query(pattern=r"^[0-9a-f]{64}$")):
+        data, exported, excluded = gradebook.export(identifier, version)
+        return Response(data, media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="assignment-gradebook-{identifier}.csv"', "Cache-Control": "no-store",
+            "X-Exported-Count": str(exported), "X-Excluded-Count": str(excluded)})
 
     @router.get("/courses/{identifier}/materials")
     def documents(identifier: str, include_archived: bool = False):

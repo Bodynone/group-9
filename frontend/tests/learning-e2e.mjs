@@ -149,4 +149,33 @@ try{
   assert.doesNotMatch(await csv.text(),/manual-b\.md/);
   assert.equal(errors.length,0,errors.join('\n'));
   console.log('PASS human batch, resumable partial review, retained batch link, next item and confirmed-only CSV');
+  const rootId=bundle.items[0].task_id;
+  async function confirmedFork(text,level){
+    const job=await api(`v3/tasks/${rootId}/revisions`,'POST',{text,manual:true},randomUUID());
+    const token=(t)=>({input_version:t.input_version,rubric_hash:t.rubric_hash,context_hash:t.context_hash,expected_review_revision:t.review_revision});
+    const graded=await api(`v2/tasks/${job.id}/review`,'PATCH',{...token(job),dimensions:job.review.dimensions.map(d=>({dimension_id:d.dimension_id,level_id:level,reason:'隔离测试',reviewed:true}))});
+    return api(`v2/tasks/${job.id}/confirm`,'POST',token(graded));
+  }
+  const left=await confirmedFork('第二稿分叉 A','basic');
+  const right=await confirmedFork('第二稿分叉 B','excellent');
+  const ledger=page.getByRole('region',{name:'作业成绩总账'});
+  await ledger.getByText('作业成绩总账',{exact:true}).click();
+  await ledger.getByLabel('总账状态筛选').selectOption('conflict');
+  const decision=ledger.getByRole('row').filter({hasText:'manual-a.txt'});
+  await decision.getByText('查看当前稿件并选择成绩',{exact:true}).click();
+  await decision.getByLabel('采用的确认稿').selectOption(left.id);
+  await decision.getByLabel('选择理由').fill('测试确认采用左稿');
+  await decision.getByRole('button',{name:'保存采用结果'}).click();
+  await ledger.getByText('已记录采用结果。原确认记录仍可查看。',{exact:true}).waitFor();
+  await ledger.getByLabel('总账状态筛选').selectOption('ready');
+  await ledger.getByText('人工选择：测试确认采用左稿',{exact:false}).waitFor();
+  const downloaded=page.waitForEvent('download');
+  await ledger.getByRole('button',{name:'下载本作业成绩 CSV'}).click();
+  const file=await downloaded;
+  assert.match(file.suggestedFilename(),/^assignment-gradebook-/);
+  const whole=(await readFile(await file.path())).toString('utf8');
+  assert.match(whole,/manual-a\.txt/);
+  assert.doesNotMatch(whole,/manual-b\.md/);
+  assert.ok(whole.includes(left.id) && !whole.includes(right.id));
+  console.log('PASS assignment gradebook, explicit fork choice and whole-assignment CSV download');
 }catch(error){await page.screenshot({path:resolve(resultDir,'failure.png'),fullPage:true});throw error;}finally{await browser.close();}

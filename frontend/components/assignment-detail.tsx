@@ -5,6 +5,7 @@ import { TaskSettings } from "@/components/task-settings";
 import { LearningSettings } from "@/components/learning-settings";
 import { LearningReview } from "@/components/learning-review";
 import { LearningResults } from "@/components/learning-results";
+import { AssignmentGradebook } from "@/components/assignment-gradebook";
 import { LearningEvaluation } from "@/components/learning-evaluation";
 import { v2, versionFields, type AnalyticsV2, type Assignment, type BatchV2, type Evidence, type Review, type RubricVersion, type SubmissionSummary, type TaskV2 } from "@/lib/grading-v2";
 import { allV2 } from "@/lib/workspace-navigation";
@@ -285,6 +286,7 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
         </section>
       {!batch && <p className="v2-validation">请选择当前作业的一个批次查看统计。单份评分与确认JSON可在“提交与复核”中查看。</p>}
       {step === "results" && <LearningResults assignmentId={assignment.id} version={`${task?.id}:${task?.status}:${task?.review_revision}:${records.length}`} onOpen={openRecord} />}
+      {step === "results" && <AssignmentGradebook assignmentId={assignment.id} onOpen={openRecord} />}
     </div>
     <div role="tabpanel" id="detail-evaluation" aria-labelledby="detail-tab-evaluation" hidden={step!=="evaluation"}>
       <LearningEvaluation key={assignment.id} assignment={assignment} records={records} onDirty={evaluationChanged} />
