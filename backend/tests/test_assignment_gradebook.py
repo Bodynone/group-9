@@ -60,6 +60,80 @@ def test_assignment_summary_partitions_and_exports_mixed_sources(settings, store
         assert client.get(path + "/export-csv", params={"version": summary["version"]}).json()["error"]["code"] == "GRADEBOOK_CHANGED"
 
 
+def test_submission_roster_validates_entire_edit_and_rejects_stale_writes(settings, store):
+    app, svc, assignment = setup(settings, store)
+    _, other = configured(svc)
+    path = f"/api/v3/assignments/{assignment}/submission-tracking"
+    with TestClient(app) as client:
+        def replace(text, revision=0):
+            return client.put(path + "/roster", json={"text": text, "expected_revision": revision})
+
+        empty = client.get(path).json()
+        assert empty["roster"]["revision"] == 0 and not empty["items"]
+        assert client.get(path + "/export-csv", params={"version": empty["version"]}).json()["error"]["code"] == "ROSTER_REQUIRED"
+        duplicate = replace("Alpha\r\n\r\naLPHa")
+        assert duplicate.status_code == 422
+        assert "第 3 行与第 1 行" in duplicate.json()["error"]["message"]
+        assert replace("E\u0301-1\nÉ-1").json()["error"]["code"] == "DUPLICATE_ROSTER_CODE"
+        assert replace("0001\n姓名\t学号").json()["error"]["code"] == "INVALID_ROSTER_CODE"
+        assert replace("\n".join(str(i) for i in range(1001))).json()["error"]["code"] == "ROSTER_LIMIT"
+        assert client.get(path).json() == empty
+        created = replace("\ufeff 0001 \r\n\r\n 班-02 ").json()
+        assert created["codes"] == ["0001", "班-02"] and created["revision"] == 1
+        assert replace("0001\n班-02", 1).json() == created
+        assert replace("New").json()["error"]["code"] == "REVISION_CONFLICT"
+        assert client.get(f"/api/v3/assignments/{other['id']}/submission-tracking").json()["roster"]["codes"] == []
+        with TestClient(create_app(settings=settings)) as reopened:
+            assert reopened.get(path).json()["roster"] == created
+        assert replace("", 1).json()["codes"] == []
+        assert client.get(path).json()["roster"]["revision"] == 2
+
+
+def test_submission_tracking_matches_roots_and_exports_current_complete_report(settings, store):
+    app, svc, assignment = setup(settings, store)
+    ready = confirm(svc, submit(svc, assignment, "ready", " e\u0301-01.TXT "))
+    app.state.learning.revise(ready["id"], "未确认修改稿", "next", manual=True)
+    pending = submit(svc, assignment, "pending", "待评")
+    fork = confirm(svc, submit(svc, assignment, "fork", "分叉"))
+    for key in ("left", "right"):
+        confirm(svc, app.state.learning.revise(fork["id"], key, key, manual=True))
+    duplicate = submit(svc, assignment, "dup", "001")
+    batch = svc.submit({"assignment_id": assignment, "name": "作业批次", "files": [
+        {"filename": "001.md", "submission_label": "001.md", "text": "正文不要导出"},
+    ]}, "tracking-batch", batch=True, manual=True)
+    outside = submit(svc, assignment, "outside", "=凭空名单")
+    path = f"/api/v3/assignments/{assignment}/submission-tracking"
+    gradebook = f"/api/v3/assignments/{assignment}/gradebook"
+    with TestClient(app) as client:
+        before = client.get(gradebook).json()["version"]
+        original_record = store.export_task(ready["id"])
+        text = "É-01\n待评\n分叉\n001\n010\n011"
+        assert client.put(path + "/roster", json={"text": text, "expected_revision": 0}).status_code == 200
+        assert client.get(gradebook).json()["version"] == before
+        result = client.get(path).json()
+        assert result["counts"] == {"ready": 1, "pending": 1, "conflict": 1, "duplicate": 1, "missing": 2, "unlisted": 1}
+        items = {item["code"]: item for item in result["items"]}
+        assert [entry["root_id"] for entry in items["É-01"]["submissions"]] == [ready["id"]]
+        assert {entry["root_id"] for entry in items["001"]["submissions"]} == {duplicate["id"], batch["items"][0]["task_id"]}
+        assert items["=凭空名单"]["submissions"][0]["root_id"] == outside["id"]
+        missing = client.get(path, params={"status": "missing", "limit": 1, "offset": 1}).json()
+        assert missing["version"] == result["version"] and missing["filtered_total"] == 2
+        assert missing["items"] == [{"code": "011", "state": "missing", "submissions": []}]
+        report = client.get(path + "/export-csv", params={"version": missing["version"]})
+        assert report.content.startswith(b"\xef\xbb\xbf")
+        exported = list(csv.DictReader(io.StringIO(report.content.decode("utf-8-sig"))))
+        assert len(exported) == 7 and exported[-1]["匿名号或提交标识"] == "'=凭空名单"
+        assert exported[4]["原提交编号"] == "" and exported[3]["核对状态"] == "重复提交"
+        assert "正文不要导出" not in report.text and "总分" not in report.text
+        confirm(svc, pending)
+        assert client.get(path + "/export-csv", params={"version": result["version"]}).json()["error"]["code"] == "TRACKING_CHANGED"
+        newer = client.get(path).json()
+        assert newer["counts"]["ready"] == 2 and newer["counts"]["pending"] == 0
+        assert client.put(path + "/roster", json={"text": text + "\n012", "expected_revision": 1}).status_code == 200
+        assert client.get(path + "/export-csv", params={"version": newer["version"]}).status_code == 409
+        assert store.export_task(ready["id"]) == original_record
+
+
 def test_retry_and_linear_revisions_keep_the_last_confirmed_result(settings, store):
     app, svc, assignment = setup(settings, store)
     initial = svc.submit({"assignment_id": assignment, "submission_label": "被重试稿", "text": "初稿"}, "ai")

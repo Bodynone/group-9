@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { v3 } from "@/lib/learning";
+import { downloadV3, v3 } from "@/lib/learning";
+import { SubmissionTracker } from "./submission-tracker";
 
 type State = "ready" | "pending" | "conflict";
 type Head = { task_id: string; revision: number; status: string; created_at: string };
@@ -28,6 +29,7 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
   const [feedback, setFeedback] = useState<{ result: Feedback; root: string; version: string; requestKey: string } | null>(null);
   const previewHeading = useRef<HTMLHeadingElement>(null);
   const previewTrigger = useRef<HTMLButtonElement>(null);
+  const searchField = useRef<HTMLInputElement>(null);
   const [loaded, setLoaded] = useState<{ key: string; data: Gradebook } | null>(null);
   const [reload, setReload] = useState(0);
   const [pending, setPending] = useState(false);
@@ -57,17 +59,8 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
   }
 
   async function download(endpoint: string, version: string, filename: string, individual = false) {
-    const response = await fetch(`/api/v3/${path}/${endpoint}?version=${encodeURIComponent(version)}${individual ? "&download=true" : ""}`, { cache: "no-store" });
-    if (!response.ok) {
-      const body = await response.json().catch(() => null);
-      throw new Error(body?.error?.message || `下载失败（${response.status}）`);
-    }
-    const url = URL.createObjectURL(await response.blob());
-    const anchor = document.createElement("a");
-    anchor.href = url; anchor.download = filename;
-    document.body.append(anchor); anchor.click(); anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice(individual ? "已下载本份确认反馈。" : `已导出 ${response.headers.get("X-Exported-Count")} 条，排除 ${response.headers.get("X-Excluded-Count")} 条。`);
+    const headers = await downloadV3(`${path}/${endpoint}?version=${encodeURIComponent(version)}${individual ? "&download=true" : ""}`, filename);
+    setNotice(individual ? "已下载本份确认反馈。" : `已导出 ${headers.get("X-Exported-Count")} 条，排除 ${headers.get("X-Excluded-Count")} 条。`);
   }
 
   return <section className="v2-card" aria-label="作业成绩总账">
@@ -81,8 +74,12 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
       </div>
       {error && <p role="alert" className="v2-error">{error}</p>}
       {notice && <p role="status">{notice}</p>}
+      <SubmissionTracker key={assignmentId} assignmentId={assignmentId} enabled={open} refreshKey={reload} onLocate={root => {
+        setError(""); setFilter("all"); setOffset(0); setSearchInput(root); setSearch(root);
+        searchField.current?.focus();
+      }} />
       <form className="v2-inline" onSubmit={e => { e.preventDefault(); setError(""); setOffset(0); setSearch(searchInput.trim()); }}>
-        <label>搜索匿名号、批次或提交编号<input type="search" value={searchInput} onChange={e => setSearchInput(e.target.value)} maxLength={200} /></label>
+        <label>搜索匿名号、批次或提交编号<input ref={searchField} type="search" value={searchInput} onChange={e => setSearchInput(e.target.value)} maxLength={200} /></label>
         <button type="submit" disabled={pending}>查找提交</button>
         {search && <button type="button" disabled={pending} onClick={() => { setError(""); setSearch(""); setSearchInput(""); setOffset(0); }}>清除搜索</button>}
       </form>

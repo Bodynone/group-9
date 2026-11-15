@@ -6,6 +6,23 @@ export async function v3<T>(path: string, method = "GET", body?: unknown, key?: 
   if (!response.ok) throw new Error(data.error?.message || `请求失败（${response.status}）`);
   return data as T;
 }
+
+export async function downloadV3(path: string, filename: string): Promise<Headers> {
+  const response = await fetch(`/api/v3/${path}`, { cache: "no-store" });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    throw new Error(body?.error?.message || `下载失败（${response.status}）`);
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return response.headers;
+}
 export type Material = { id: string; title: string; filename: string; revision: number; version_no: number; archived: boolean; characters: number; content_hash: string; file_hash: string; text?: string };
 export type Policy = { revision: number; retrieval_enabled: boolean; audit_enabled: boolean };
 export type MaterialMatch = { document_id: string; title: string; content_hash: string; start: number; end: number; quote: string; retrieval_score: number };

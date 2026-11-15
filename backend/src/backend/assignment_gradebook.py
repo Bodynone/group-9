@@ -4,6 +4,9 @@ from collections import defaultdict
 import csv
 from decimal import Decimal
 import io
+import json
+import re
+from unicodedata import normalize
 from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -11,6 +14,8 @@ from .schemas_v2 import V2Error, digest, money
 from .storage import Store, now
 
 FEEDBACK_PACKAGE_LIMIT = 32 * 1024 * 1024
+TRACKING_STATES = {"missing": "缺交", "pending": "已交待确认", "conflict": "已交待选版本", "ready": "成绩已确定",
+                   "duplicate": "重复提交", "unlisted": "名单外提交"}
 
 
 class AssignmentGradebook:
@@ -22,6 +27,7 @@ class AssignmentGradebook:
                 task_id TEXT NOT NULL, candidates_hash TEXT NOT NULL, reason TEXT NOT NULL, chosen_at TEXT NOT NULL
             )""")
             self.db.execute("CREATE INDEX IF NOT EXISTS gradebook_choice_assignment ON assignment_gradebook_choices (assignment_id, root_id)")
+            self.db.execute("CREATE TABLE IF NOT EXISTS assignment_submission_rosters (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
 
     @staticmethod
     def lineage_error():
@@ -118,6 +124,88 @@ class AssignmentGradebook:
                 not term or any(term in (row[key] or "").casefold() for key in ("submission_label", "root_id", "batch_name")))]
             return {"items": filtered[offset:offset + limit], "filtered_total": len(filtered), "total": len(rows),
                     "counts": counts, "version": version, "statistics": self._statistics(rows)}
+
+    @staticmethod
+    def _roster_key(code):
+        return normalize("NFC", code.strip().casefold())
+
+    def _roster(self, assignment_id):
+        row = self.db.execute("SELECT body FROM assignment_submission_rosters WHERE id=?", (assignment_id,)).fetchone()
+        return json.loads(row[0]) if row else {"id": assignment_id, "revision": 0, "codes": []}
+
+    def save_roster(self, assignment_id, expected_revision, text):
+        codes, lines = [], {}
+        for number, line in enumerate(text.removeprefix("\ufeff").splitlines(), start=1):
+            code = normalize("NFC", line.strip())
+            if not code:
+                continue
+            if not re.fullmatch(r"[^\W_][\w-]{0,63}", code):
+                raise V2Error("INVALID_ROSTER_CODE", f"第 {number} 行的匿名号格式无效，请每行填写一个编号", 422)
+            key = self._roster_key(code)
+            if key in lines:
+                raise V2Error("DUPLICATE_ROSTER_CODE", f"第 {number} 行与第 {lines[key]} 行的匿名号重复", 422)
+            if len(codes) >= 1000:
+                raise V2Error("ROSTER_LIMIT", "本作业的应交名单最多包含 1000 个匿名号", 422)
+            codes.append(code)
+            lines[key] = number
+        with self.store.transaction():
+            self.service.get("assignments", assignment_id)
+            current = self._roster(assignment_id)
+            if current["revision"] != expected_revision:
+                raise V2Error("REVISION_CONFLICT", "应交名单已被更新，请刷新后再核对")
+            if current["codes"] == codes:
+                return current
+            return self.service.put("assignment_submission_rosters", {
+                "id": assignment_id, "revision": expected_revision + 1, "codes": codes})
+
+    def _tracking(self, assignment_id):
+        _, submissions, _, gradebook_version = self._snapshot(assignment_id)
+        roster = self._roster(assignment_id)
+        version = digest([gradebook_version, roster["revision"]])
+        rows, outside = [], []
+        if roster["codes"]:
+            matched = {self._roster_key(code): [] for code in roster["codes"]}
+            for row in submissions:
+                label = row["submission_label"]
+                key = re.sub(r"\.(txt|md)$", "", self._roster_key(label))
+                entry = {"root_id": row["root_id"], "submission_label": label, "batch_name": row["batch_name"], "state": row["state"]}
+                if key in matched:
+                    matched[key].append(entry)
+                else:
+                    outside.append({"code": label, "state": "unlisted", "submissions": [entry]})
+            for code in roster["codes"]:
+                entries = matched[self._roster_key(code)]
+                state = entries[0]["state"] if entries else "missing"
+                if len(entries) > 1:
+                    state = "duplicate"
+                rows.append({"code": code, "state": state, "submissions": entries})
+        return roster, rows + outside, version
+
+    def tracking(self, assignment_id, status, limit, offset):
+        with self.store._snapshot():
+            roster, rows, version = self._tracking(assignment_id)
+            counts = dict.fromkeys(TRACKING_STATES, 0)
+            for row in rows:
+                counts[row["state"]] += 1
+            filtered = rows if status == "all" else [row for row in rows if row["state"] == status]
+            return {"roster": roster, "counts": counts, "version": version,
+                    "items": filtered[offset:offset + limit], "filtered_total": len(filtered)}
+
+    def export_tracking(self, assignment_id, expected_version):
+        with self.store._snapshot():
+            roster, rows, version = self._tracking(assignment_id)
+            if version != expected_version:
+                raise V2Error("TRACKING_CHANGED", "提交核对已更新，请刷新后再下载")
+            if not roster["codes"]:
+                raise V2Error("ROSTER_REQUIRED", "请先保存应交名单")
+            out = io.StringIO(newline="")
+            out.write("\ufeff")
+            writer = csv.writer(out)
+            writer.writerow(["匿名号或提交标识", "核对状态", "原提交份数", "原提交编号"])
+            for row in rows:
+                writer.writerow([Store._csv_text(row["code"]), TRACKING_STATES[row["state"]], len(row["submissions"]),
+                                 " | ".join(entry["root_id"] for entry in row["submissions"])])
+            return out.getvalue()
 
     def select(self, assignment_id, root_id, body):
         with self.store.transaction():

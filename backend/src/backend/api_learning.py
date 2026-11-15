@@ -76,6 +76,11 @@ class GradebookSelection(StrictModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
+class SubmissionRoster(StrictModel):
+    expected_revision: StrictInt = Field(ge=0)
+    text: str = Field(max_length=100000)
+
+
 def install(app, learning, runner, provider):
     router = APIRouter(prefix="/api/v3")
     evaluations = Evaluations(learning)
@@ -116,6 +121,22 @@ def install(app, learning, runner, provider):
         return Response(data, media_type="application/zip", headers={
             "Content-Disposition": f'attachment; filename="assignment-feedback-{identifier}.zip"', "Cache-Control": "no-store",
             "X-Exported-Count": str(exported), "X-Excluded-Count": str(excluded)})
+
+    @router.get("/assignments/{identifier}/submission-tracking")
+    def submission_tracking(identifier: str, status: Literal["all", "missing", "pending", "conflict", "ready", "duplicate", "unlisted"] = "all",
+                            limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0)):
+        result = gradebook.tracking(identifier, status, limit, offset)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.put("/assignments/{identifier}/submission-tracking/roster")
+    def save_submission_roster(identifier: str, body: SubmissionRoster):
+        result = gradebook.save_roster(identifier, body.expected_revision, body.text)
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    @router.get("/assignments/{identifier}/submission-tracking/export-csv")
+    def export_submission_tracking(identifier: str, version: str = Query(pattern=r"^[0-9a-f]{64}$")):
+        return Response(gradebook.export_tracking(identifier, version), media_type="text/csv; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="submission-tracking-{identifier}.csv"', "Cache-Control": "no-store"})
 
     @router.get("/courses/{identifier}/materials")
     def documents(identifier: str, include_archived: bool = False):
