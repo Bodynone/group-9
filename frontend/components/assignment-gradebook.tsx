@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { v3 } from "@/lib/learning";
 
 type State = "ready" | "pending" | "conflict";
@@ -11,7 +11,10 @@ type Row = {
   state: State; selected: Confirmed | null; candidates: Confirmed[]; heads: Head[];
   selection_version: string; choice: { reason: string; chosen_at: string } | null;
 };
-type Gradebook = { items: Row[]; total: number; filtered_total: number; counts: Record<State, number>; version: string };
+type Gradebook = { items: Row[]; total: number; filtered_total: number; counts: Record<State, number>; version: string;
+  statistics: { count: number; average: string | null; minimum: string | null; maximum: string | null; bands: { label: string; count: number }[] };
+};
+type Feedback = { filename: string; text: string };
 const statusText: Record<State, string> = { ready: "已确定", pending: "待确认", conflict: "待选版本" };
 const taskText: Record<string, string> = { queued: "排队中", running: "处理中", pending_review: "待复核", failed: "失败", confirmed: "已确认" };
 const pageSize = 30;
@@ -20,25 +23,32 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState<State | "all">("all");
   const [offset, setOffset] = useState(0);
+  const [searchInput, setSearchInput] = useState("");
+  const [search, setSearch] = useState("");
+  const [feedback, setFeedback] = useState<{ result: Feedback; root: string; version: string; requestKey: string } | null>(null);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const previewTrigger = useRef<HTMLButtonElement>(null);
   const [loaded, setLoaded] = useState<{ key: string; data: Gradebook } | null>(null);
   const [reload, setReload] = useState(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const path = `assignments/${assignmentId}/gradebook`;
-  const requestKey = `${path}:${filter}:${offset}:${reload}`;
+  const requestKey = JSON.stringify([path, filter, offset, search, reload]);
   const data = loaded?.key === requestKey ? loaded.data : undefined;
+  const preview = feedback?.requestKey === requestKey && feedback.version === data?.version ? feedback : null;
   useEffect(() => {
     if (!open) return;
     let ignore = false;
-    v3<Gradebook>(`${path}?status=${filter}&limit=${pageSize}&offset=${offset}`).then(value => {
+    v3<Gradebook>(`${path}?status=${filter}&limit=${pageSize}&offset=${offset}&q=${encodeURIComponent(search)}`).then(value => {
       if (ignore) return;
       if (offset > 0 && offset >= value.filtered_total) {
         setOffset(Math.max(0, Math.floor((value.filtered_total - 1) / pageSize) * pageSize));
       } else setLoaded({ key: requestKey, data: value });
     }).catch(e => { if (!ignore) setError(e.message); });
     return () => { ignore = true; };
-  }, [open, path, filter, offset, requestKey]);
+  }, [open, path, filter, offset, search, requestKey]);
+  useEffect(() => { if (preview) previewHeading.current?.focus(); }, [preview]);
 
   async function act(work: () => Promise<void>) {
     setPending(true); setError(""); setNotice("");
@@ -46,18 +56,18 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
     finally { setPending(false); }
   }
 
-  async function download(version: string) {
-    const response = await fetch(`/api/v3/${path}/export-csv?version=${encodeURIComponent(version)}`, { cache: "no-store" });
+  async function download(endpoint: string, version: string, filename: string, individual = false) {
+    const response = await fetch(`/api/v3/${path}/${endpoint}?version=${encodeURIComponent(version)}${individual ? "&download=true" : ""}`, { cache: "no-store" });
     if (!response.ok) {
       const body = await response.json().catch(() => null);
       throw new Error(body?.error?.message || `下载失败（${response.status}）`);
     }
     const url = URL.createObjectURL(await response.blob());
     const anchor = document.createElement("a");
-    anchor.href = url; anchor.download = `assignment-gradebook-${assignmentId}.csv`;
+    anchor.href = url; anchor.download = filename;
     document.body.append(anchor); anchor.click(); anchor.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice(`已导出 ${response.headers.get("X-Exported-Count")} 条成绩，排除 ${response.headers.get("X-Excluded-Count")} 条。`);
+    setNotice(individual ? "已下载本份确认反馈。" : `已导出 ${response.headers.get("X-Exported-Count")} 条，排除 ${response.headers.get("X-Excluded-Count")} 条。`);
   }
 
   return <section className="v2-card" aria-label="作业成绩总账">
@@ -66,11 +76,21 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
       <p>汇总本作业的批次和单份。重试与修改稿归在原提交下；成绩以已确认记录为准。</p>
       <div className="v2-actions">
         <button type="button" disabled={pending} onClick={() => { setError(""); setNotice(""); setReload(n => n + 1); }}>刷新总账</button>
-        <button type="button" className="v2-primary" disabled={pending || !data?.counts.ready} onClick={() => data && void act(() => download(data.version))}>下载本作业成绩 CSV</button>
+        <button type="button" className="v2-primary" disabled={pending || !data?.counts.ready} onClick={() => data && void act(() => download("export-csv", data.version, `assignment-gradebook-${assignmentId}.csv`))}>下载本作业成绩 CSV</button>
+        <button type="button" disabled={pending || !data?.counts.ready} onClick={() => data && void act(() => download("feedback-zip", data.version, `assignment-feedback-${assignmentId}.zip`))}>下载作业反馈 ZIP</button>
       </div>
       {error && <p role="alert" className="v2-error">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      {data && <><p>共 {data.total} 条 · 已确定 {data.counts.ready} · 待确认 {data.counts.pending} · 待选版本 {data.counts.conflict}。下载覆盖整次作业，排除未确定的 {data.total - data.counts.ready} 条。</p>
+      <form className="v2-inline" onSubmit={e => { e.preventDefault(); setError(""); setOffset(0); setSearch(searchInput.trim()); }}>
+        <label>搜索匿名号、批次或提交编号<input type="search" value={searchInput} onChange={e => setSearchInput(e.target.value)} maxLength={200} /></label>
+        <button type="submit" disabled={pending}>查找提交</button>
+        {search && <button type="button" disabled={pending} onClick={() => { setError(""); setSearch(""); setSearchInput(""); setOffset(0); }}>清除搜索</button>}
+      </form>
+      {data && <><p>共 {data.total} 条 · 已确定 {data.counts.ready} · 待确认 {data.counts.pending} · 待选版本 {data.counts.conflict}。批量下载覆盖整次作业，排除未确定的 {data.total - data.counts.ready} 条。</p>
+        <details><summary>成绩概况（仅已确定成绩）</summary>
+          {data.statistics.count ? <><p>平均 {data.statistics.average} 分 · 最高 {data.statistics.maximum} 分 · 最低 {data.statistics.minimum} 分</p>
+            <ul>{data.statistics.bands.map(band => <li key={band.label}>{band.label} 分：{band.count} 份</li>)}</ul></> : <p>暂无已确定成绩，暂不统计分数。</p>}
+        </details>
         <label>总账状态筛选<select value={filter} disabled={pending} onChange={e => { setError(""); setFilter(e.target.value as typeof filter); setOffset(0); }}>
           <option value="all">全部</option><option value="ready">已确定</option><option value="pending">待确认</option><option value="conflict">待选版本</option>
         </select></label>
@@ -82,7 +102,15 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
             <td>{row.selected ? `第 ${row.selected.revision} 稿 · ${row.selected.total} 分` : "—"}
               {row.choice && <p>人工选择：{row.choice.reason} <time dateTime={row.choice.chosen_at}>{new Date(row.choice.chosen_at).toLocaleString("zh-CN", { hour12: false })}</time></p>}
             </td>
-            <td>{row.selected && <button type="button" disabled={pending} onClick={() => void onOpen(row.selected!.task_id)}>打开采用稿</button>}
+            <td>{row.selected && <div className="v2-actions"><button type="button" disabled={pending} onClick={() => void onOpen(row.selected!.task_id)}>打开采用稿</button>
+              <button type="button" disabled={pending} onClick={e => {
+                previewTrigger.current = e.currentTarget;
+                void act(async () => {
+                  setFeedback(null);
+                  const result = await v3<Feedback>(`${path}/${row.root_id}/feedback?version=${encodeURIComponent(data.version)}`);
+                  setFeedback({ result, root: row.root_id, version: data.version, requestKey });
+                });
+              }}>预览反馈</button></div>}
               <details><summary>查看当前稿件{row.candidates.length > 1 ? "并选择成绩" : ""}</summary>
                 {row.heads.filter(head => head.status !== "confirmed").map(head => <p key={head.task_id}>第 {head.revision} 稿 · {taskText[head.status]} · {head.task_id.slice(0, 8)} <button type="button" disabled={pending} onClick={() => void onOpen(head.task_id)}>打开复核</button></p>)}
                 {row.candidates.map(candidate => <p key={candidate.record_id}>第 {candidate.revision} 稿 · 已确认 {candidate.total} 分 · {candidate.task_id.slice(0, 8)} <button type="button" disabled={pending} onClick={() => void onOpen(candidate.task_id)}>查看确认记录</button></p>)}
@@ -107,6 +135,12 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
           </tr>)}</tbody>
         </table></div>}
         {data.filtered_total > pageSize && <div className="v2-actions"><button type="button" disabled={pending || offset === 0} onClick={() => setOffset(n => n - pageSize)}>上一页</button><button type="button" disabled={pending || offset + pageSize >= data.filtered_total} onClick={() => setOffset(n => n + pageSize)}>下一页</button></div>}
+        {preview && <section aria-label="学生反馈预览">
+          <h3 ref={previewHeading} tabIndex={-1}>学生反馈预览</h3><p>下载前请核对匿名号和评语。系统不会发送此文件。</p>
+          <pre className="v2-source" tabIndex={0}>{preview.result.text}</pre>
+          <div className="v2-actions"><button type="button" disabled={pending} onClick={() => void act(() => download(`${preview.root}/feedback`, preview.version, preview.result.filename, true))}>下载本份反馈 TXT</button>
+            <button type="button" disabled={pending} onClick={() => { setFeedback(null); previewTrigger.current?.focus(); }}>关闭预览</button></div>
+        </section>}
       </>}
       {!data && open && !error && <p role="status">正在读取成绩总账…</p>}
     </details>

@@ -178,4 +178,26 @@ try{
   assert.doesNotMatch(whole,/manual-b\.md/);
   assert.ok(whole.includes(left.id) && !whole.includes(right.id));
   console.log('PASS assignment gradebook, explicit fork choice and whole-assignment CSV download');
+  await ledger.getByLabel('搜索匿名号、批次或提交编号').fill('MANUAL-A');
+  await ledger.getByRole('button',{name:'查找提交'}).click();
+  await ledger.getByRole('button',{name:'清除搜索'}).waitFor();
+  const match=ledger.getByRole('row').filter({hasText:'manual-a.txt'});
+  await match.getByRole('button',{name:'预览反馈'}).click();
+  const preview=ledger.getByRole('region',{name:'学生反馈预览'});
+  await page.waitForFunction(()=>document.activeElement?.textContent==='学生反馈预览');
+  const body=await preview.locator('pre').textContent();
+  assert.ok(body.includes('隔离测试')&&body.includes('第 2 稿')&&!body.includes('第二稿分叉 A')&&!body.includes('测试确认采用左稿'));
+  const txt=page.waitForEvent('download');
+  await preview.getByRole('button',{name:'下载本份反馈 TXT'}).click();
+  assert.match((await txt).suggestedFilename(),/^feedback-.*\.txt$/);
+  await preview.getByRole('button',{name:'关闭预览'}).click();
+  await page.waitForFunction(()=>document.activeElement?.textContent==='预览反馈');
+  const zip=page.waitForEvent('download');
+  await ledger.getByRole('button',{name:'下载作业反馈 ZIP'}).click();
+  const bundleFile=await zip;
+  assert.match(bundleFile.suggestedFilename(),/^assignment-feedback-.*\.zip$/);
+  assert.equal((await readFile(await bundleFile.path())).subarray(0,2).toString(),'PK');
+  await ledger.getByText('成绩概况（仅已确定成绩）',{exact:true}).click();
+  await ledger.getByText('平均 ',{exact:false}).waitFor();
+  console.log('PASS gradebook search, confirmed statistics, feedback preview, TXT and ZIP downloads');
 }catch(error){await page.screenshot({path:resolve(resultDir,'failure.png'),fullPage:true});throw error;}finally{await browser.close();}

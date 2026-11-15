@@ -2,11 +2,15 @@
 
 from collections import defaultdict
 import csv
+from decimal import Decimal
 import io
-from uuid import uuid4
+from uuid import UUID, uuid4
+from zipfile import ZIP_DEFLATED, ZipFile
 
-from .schemas_v2 import V2Error, digest
+from .schemas_v2 import V2Error, digest, money
 from .storage import Store, now
+
+FEEDBACK_PACKAGE_LIMIT = 32 * 1024 * 1024
 
 
 class AssignmentGradebook:
@@ -96,12 +100,24 @@ class AssignmentGradebook:
         counts = {state: sum(row["state"] == state for row in rows) for state in ("ready", "pending", "conflict")}
         return assignment, rows, counts, digest([assignment_id, rows])
 
-    def list(self, assignment_id, status, limit, offset):
+    @staticmethod
+    def _statistics(rows):
+        scores = [Decimal(row["selected"]["total"]) for row in rows if row["selected"]]
+        boundaries = [(0, 60), (60, 70), (70, 80), (80, 90), (90, 101)]
+        labels = ["低于 60", "60 至未满 70", "70 至未满 80", "80 至未满 90", "90 至 100"]
+        return {"count": len(scores), "average": money(sum(scores) / len(scores)) if scores else None,
+                "minimum": money(min(scores)) if scores else None, "maximum": money(max(scores)) if scores else None,
+                "bands": [{"label": label, "count": sum(lo <= score < hi for score in scores)}
+                          for label, (lo, hi) in zip(labels, boundaries)]}
+
+    def list(self, assignment_id, status, limit, offset, query=""):
         with self.store._snapshot():
             _, rows, counts, version = self._snapshot(assignment_id)
-            filtered = rows if status == "all" else [row for row in rows if row["state"] == status]
+            term = query.strip().casefold()
+            filtered = [row for row in rows if (status == "all" or row["state"] == status) and (
+                not term or any(term in (row[key] or "").casefold() for key in ("submission_label", "root_id", "batch_name")))]
             return {"items": filtered[offset:offset + limit], "filtered_total": len(filtered), "total": len(rows),
-                    "counts": counts, "version": version}
+                    "counts": counts, "version": version, "statistics": self._statistics(rows)}
 
     def select(self, assignment_id, root_id, body):
         with self.store.transaction():
@@ -120,11 +136,26 @@ class AssignmentGradebook:
                 token, assignment_id, root_id, body["task_id"], digest([c["record_id"] for c in row["candidates"]]), reason, now()))
             return {"choice_id": token}
 
+    def _checked_snapshot(self, assignment_id, expected_version):
+        assignment, rows, counts, version = self._snapshot(assignment_id)
+        if expected_version != version:
+            raise V2Error("GRADEBOOK_CHANGED", "作业成绩总账已更新，请刷新后再试")
+        return assignment, rows, counts
+
+    def _confirmed_review(self, assignment, selected, definition):
+        confirmed = self.store.export_task(selected["task_id"])
+        task = confirmed["task"]
+        if task["rubric_version_id"] != assignment["rubric_version_id"] or task["assignment_id"] != assignment["id"]:
+            raise self.lineage_error()
+        grade = task["review"]
+        entries = {d["dimension_id"]: d for d in grade["dimensions"]}
+        if set(entries) != {d["id"] for d in definition["dimensions"]}:
+            raise self.lineage_error()
+        return grade, entries
+
     def export(self, assignment_id, expected_version):
         with self.store._snapshot():
-            assignment, rows, counts, version = self._snapshot(assignment_id)
-            if expected_version != version:
-                raise V2Error("GRADEBOOK_CHANGED", "作业成绩总账已更新，请刷新后重新下载")
+            assignment, rows, counts = self._checked_snapshot(assignment_id, expected_version)
             if not counts["ready"]:
                 raise V2Error("NO_CONFIRMED_RECORDS", "暂无可导出的已确定成绩")
             definition = self.service.get("rubric_versions", assignment["rubric_version_id"])["definition"]
@@ -136,15 +167,61 @@ class AssignmentGradebook:
             for row in rows:
                 if not (selected := row["selected"]):
                     continue
-                confirmed = self.store.export_task(selected["task_id"])
-                task = confirmed["task"]
-                if task["rubric_version_id"] != assignment["rubric_version_id"] or task["assignment_id"] != assignment_id:
-                    raise self.lineage_error()
-                grade = task["review"]
-                scores = {d["dimension_id"]: d["score"] for d in grade["dimensions"]}
-                if set(scores) != {d["id"] for d in definition["dimensions"]}:
-                    raise self.lineage_error()
+                grade, entries = self._confirmed_review(assignment, selected, definition)
                 writer.writerow([safe(row["submission_label"]), row["root_id"], safe(row["batch_name"] or ""), selected["revision"],
-                                 selected["task_id"], task["rubric_version_id"], *[scores[d["id"]] for d in definition["dimensions"]],
+                                 selected["task_id"], assignment["rubric_version_id"], *[entries[d["id"]]["score"] for d in definition["dimensions"]],
                                  grade["total"], selected["record_id"], selected["confirmed_at"]])
             return out.getvalue(), counts["ready"], len(rows) - counts["ready"]
+
+    def _feedback(self, assignment, row, definition):
+        selected = row["selected"]
+        grade, entries = self._confirmed_review(assignment, selected, definition)
+        try:
+            filename = f"feedback-{UUID(row['root_id'])}.txt"
+        except ValueError:
+            raise self.lineage_error() from None
+        lines = ["作业反馈（已确认）", f"作业：{assignment['title']}", f"匿名号：{row['submission_label']}",
+                 f"采用稿次：第 {selected['revision']} 稿", f"总分：{grade['total']} / {definition['total_score']}", ""]
+        for dimension in definition["dimensions"]:
+            entry = entries[dimension["id"]]
+            lines.extend([f"{dimension['name']}：{entry['score']} / {dimension['max_score']}", entry["reason"], ""])
+        return {"filename": filename, "text": "\n".join(lines)}
+
+    def feedback(self, assignment_id, root_id, expected_version):
+        with self.store._snapshot():
+            assignment, rows, _ = self._checked_snapshot(assignment_id, expected_version)
+            row = next((row for row in rows if row["root_id"] == root_id), None)
+            if row is None:
+                raise V2Error("NOT_FOUND", "此作业没有这条原提交", 404)
+            if row["selected"] is None:
+                raise V2Error("NO_CONFIRMED_RECORDS", "此提交尚未确定采用的成绩")
+            definition = self.service.get("rubric_versions", assignment["rubric_version_id"])["definition"]
+            return self._feedback(assignment, row, definition)
+
+    def feedback_package(self, assignment_id, expected_version):
+        with self.store._snapshot():
+            assignment, rows, counts = self._checked_snapshot(assignment_id, expected_version)
+            if not counts["ready"]:
+                raise V2Error("NO_CONFIRMED_RECORDS", "暂无可打包的反馈")
+            definition = self.service.get("rubric_versions", assignment["rubric_version_id"])["definition"]
+            buffer, index = io.BytesIO(), io.StringIO(newline="")
+            index.write("\ufeff")
+            writer = csv.writer(index)
+            writer.writerow(["匿名号", "原提交编号", "采用稿次", "反馈文件名"])
+            size = 0
+            with ZipFile(buffer, "w", compression=ZIP_DEFLATED, compresslevel=5) as bundle:
+                for row in rows:
+                    if row["selected"] is None:
+                        continue
+                    feedback = self._feedback(assignment, row, definition)
+                    content = feedback["text"].encode("utf-8-sig")
+                    size += len(content)
+                    if size > FEEDBACK_PACKAGE_LIMIT:
+                        raise V2Error("FEEDBACK_PACKAGE_LIMIT", "反馈包超过 32 MiB，请逐份下载", 413)
+                    bundle.writestr(feedback["filename"], content)
+                    writer.writerow([Store._csv_text(row["submission_label"]), row["root_id"], row["selected"]["revision"], feedback["filename"]])
+                manifest = index.getvalue().encode("utf-8")
+                if size + len(manifest) > FEEDBACK_PACKAGE_LIMIT:
+                    raise V2Error("FEEDBACK_PACKAGE_LIMIT", "反馈包超过 32 MiB，请逐份下载", 413)
+                bundle.writestr("index.csv", manifest)
+            return buffer.getvalue(), counts["ready"], len(rows) - counts["ready"]

@@ -1,7 +1,7 @@
 """Additive v3 endpoints; shipped /api and /api/v2 contracts remain unchanged."""
 
 from fastapi import APIRouter, Header, Query
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 import base64
 from pathlib import PurePath
 from typing import Literal
@@ -88,8 +88,8 @@ def install(app, learning, runner, provider):
 
     @router.get("/assignments/{identifier}/gradebook")
     def list_gradebook(identifier: str, status: Literal["all", "ready", "pending", "conflict"] = "all",
-                       limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0)):
-        return gradebook.list(identifier, status, limit, offset)
+                       limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0), q: str = Query("", max_length=200)):
+        return gradebook.list(identifier, status, limit, offset, q)
 
     @router.post("/assignments/{identifier}/gradebook/{root_id}/selection", status_code=201)
     def select_gradebook(identifier: str, root_id: str, body: GradebookSelection):
@@ -100,6 +100,21 @@ def install(app, learning, runner, provider):
         data, exported, excluded = gradebook.export(identifier, version)
         return Response(data, media_type="text/csv; charset=utf-8", headers={
             "Content-Disposition": f'attachment; filename="assignment-gradebook-{identifier}.csv"', "Cache-Control": "no-store",
+            "X-Exported-Count": str(exported), "X-Excluded-Count": str(excluded)})
+
+    @router.get("/assignments/{identifier}/gradebook/{root_id}/feedback")
+    def assignment_feedback(identifier: str, root_id: str, version: str = Query(pattern=r"^[0-9a-f]{64}$"), download: bool = False):
+        result = gradebook.feedback(identifier, root_id, version)
+        if not download:
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
+        return Response(result["text"].encode("utf-8-sig"), media_type="text/plain; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="{result["filename"]}"', "Cache-Control": "no-store"})
+
+    @router.get("/assignments/{identifier}/gradebook/feedback-zip")
+    def assignment_feedback_package(identifier: str, version: str = Query(pattern=r"^[0-9a-f]{64}$")):
+        data, exported, excluded = gradebook.feedback_package(identifier, version)
+        return Response(data, media_type="application/zip", headers={
+            "Content-Disposition": f'attachment; filename="assignment-feedback-{identifier}.zip"', "Cache-Control": "no-store",
             "X-Exported-Count": str(exported), "X-Excluded-Count": str(excluded)})
 
     @router.get("/courses/{identifier}/materials")

@@ -1,9 +1,11 @@
 import csv
 import io
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
 from backend.app import create_app
+from backend.assignment_gradebook import AssignmentGradebook
 from test_v2 import configured, review_body, versions
 
 
@@ -110,3 +112,64 @@ def test_forks_require_a_fresh_explicit_selection(settings, store):
         assert reset["items"][0]["state"] == "conflict" and reset["items"][0]["choice"] is None
         assert client.get(path + "/export-csv", params={"version": after["version"]}).status_code == 409
         assert {i: svc.store.export_task(i) for i in before} == before
+
+
+def test_search_keeps_whole_assignment_statistics_and_export(settings, store):
+    app, svc, assignment = setup(settings, store)
+    lower = confirm(svc, submit(svc, assignment, "one", "Group-A"))
+    confirm(svc, submit(svc, assignment, "two", "Group-B"), "excellent")
+    submit(svc, assignment, "waiting", "Group-A")
+    path = f"/api/v3/assignments/{assignment}/gradebook"
+    with TestClient(app) as client:
+        result = client.get(path, params={"q": " group-a ", "status": "ready"}).json()
+        assert result["filtered_total"] == 1 and result["items"][0]["root_id"] == lower["id"]
+        stats = result["statistics"]
+        assert (stats["count"], stats["minimum"], stats["average"], stats["maximum"]) == (2, "70.00", "85.00", "100.00")
+        assert [band["count"] for band in stats["bands"]] == [0, 0, 1, 0, 1]
+        assert client.get(path, params={"q": lower["id"][:15]}).json()["filtered_total"] == 1
+        csv_result = client.get(path + "/export-csv", params={"version": result["version"]})
+        assert csv_result.headers["X-Exported-Count"] == "2"
+
+
+def test_score_bands_and_empty_statistics():
+    gradebook = AssignmentGradebook
+    scores = [{"selected": {"total": score}} for score in ("0.00", "59.99", "60.00", "70.00", "80.00", "90.00", "100.00")]
+    assert [band["count"] for band in gradebook._statistics(scores)["bands"]] == [2, 1, 1, 1, 2]
+    assert gradebook._statistics([{"selected": None}])["average"] is None
+
+
+def test_feedback_matches_approved_revision_and_never_exposes_internal_fields(settings, store, monkeypatch):
+    app, svc, assignment = setup(settings, store)
+    initial = confirm(svc, submit(svc, assignment, "initial", "=../../same"))
+    separate = confirm(svc, submit(svc, assignment, "separate", "=../../same"))
+    revised = app.state.learning.revise(initial["id"], "学生私有修改稿正文", "next", manual=True)
+    result = confirm(svc, revised, "excellent")
+    pending = submit(svc, assignment, "pending", "未确认不得打包")
+    path = f"/api/v3/assignments/{assignment}/gradebook"
+    target = f"{path}/{initial['id']}/feedback"
+    with TestClient(app) as client:
+        version = client.get(path).json()["version"]
+        preview = client.get(target, params={"version": version}).json()
+        assert set(preview) == {"text", "filename"}
+        assert "采用稿次：第 2 稿" in preview["text"] and "总分：100.00" in preview["text"]
+        assert "教师独立核查后调整" in preview["text"]
+        assert all(private not in preview["text"] for private in ("学生私有修改稿正文", "初稿原文", "仅供教师比较", result["id"]))
+        assert "/" not in preview["filename"] and ".." not in preview["filename"]
+        single = client.get(target, params={"version": version, "download": "true"})
+        assert single.content.decode("utf-8-sig") == preview["text"]
+        assert "attachment;" in single.headers["Content-Disposition"]
+        response = client.get(path + "/feedback-zip", params={"version": version})
+        assert response.headers["X-Exported-Count"] == "2" and response.headers["X-Excluded-Count"] == "1"
+        with ZipFile(io.BytesIO(response.content)) as bundle:
+            assert len(bundle.namelist()) == len(set(bundle.namelist())) == 3
+            index = list(csv.DictReader(io.StringIO(bundle.read("index.csv").decode("utf-8-sig"))))
+            assert {row["原提交编号"] for row in index} == {initial["id"], separate["id"]}
+            assert all(row["匿名号"] == "'=../../same" and row["反馈文件名"] in bundle.namelist() for row in index)
+            assert bundle.read(preview["filename"]) == single.content
+        assert client.get(f"{path}/{pending['id']}/feedback", params={"version": version}).status_code == 409
+        monkeypatch.setattr("backend.assignment_gradebook.FEEDBACK_PACKAGE_LIMIT", 1)
+        assert client.get(path + "/feedback-zip", params={"version": version}).status_code == 413
+        assert client.get(target, params={"version": version}).status_code == 200
+        confirm(svc, pending)
+        assert client.get(target, params={"version": version, "download": "true"}).status_code == 409
+        assert client.get(path + "/feedback-zip", params={"version": version}).status_code == 409
