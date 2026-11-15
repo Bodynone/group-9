@@ -7,7 +7,7 @@ from pathlib import PurePath
 from pydantic import Field, StrictBool, StrictInt
 
 from .evaluation import Evaluations
-from .schemas_v2 import StrictModel, Versions, V2Error, canonical
+from .schemas_v2 import BatchCreate, ReviewProgress, StrictModel, TaskCreate, Versions, V2Error, canonical
 
 
 class DocumentUpload(StrictModel):
@@ -30,6 +30,7 @@ class Policy(StrictModel):
 
 class RevisionText(StrictModel):
     text: str = Field(min_length=1, max_length=50000)
+    manual: StrictBool = False
 
 
 class Acknowledgment(Versions):
@@ -119,15 +120,33 @@ def install(app, learning, runner, provider):
     def detail(identifier: str):
         return learning.detail(identifier)
 
+    @router.post("/manual-submissions", status_code=201)
+    def manual_submission(body: TaskCreate, idempotency_key: str | None = Header(default=None)):
+        return learning.service.submit(body.model_dump(), idempotency_key, manual=True)
+
+    @router.post("/manual-batches", status_code=201)
+    def manual_batch(body: BatchCreate, idempotency_key: str | None = Header(default=None)):
+        return learning.service.submit(body.model_dump(), idempotency_key, batch=True, manual=True)
+
+    @router.post("/batches/{identifier}/manual-failures")
+    def take_over_batch_failures(identifier: str):
+        return learning.service.manual_batch_failures(identifier)
+
+    @router.patch("/tasks/{identifier}/review-progress")
+    def save_review_progress(identifier: str, body: ReviewProgress):
+        return learning.service.review(identifier, body.model_dump(), allow_incomplete=True)
+
     @router.post("/tasks/{identifier}/audit-acknowledgment")
     def acknowledge(identifier: str, body: Acknowledgment):
         return learning.acknowledge(identifier, body.model_dump())
 
     @router.post("/tasks/{identifier}/revisions", status_code=202)
     async def revise(identifier: str, body: RevisionText, idempotency_key: str | None = Header(default=None)):
-        ensure_model()
-        task = learning.revise(identifier, body.text, idempotency_key)
-        runner.schedule(task["id"])
+        if not body.manual:
+            ensure_model()
+        task = learning.revise(identifier, body.text, idempotency_key, manual=body.manual)
+        if not body.manual:
+            runner.schedule(task["id"])
         return task
 
     @router.get("/tasks/{identifier}/comparison")

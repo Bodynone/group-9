@@ -8,9 +8,16 @@ import { LearningResults } from "@/components/learning-results";
 import { LearningEvaluation } from "@/components/learning-evaluation";
 import { v2, versionFields, type AnalyticsV2, type Assignment, type BatchV2, type Evidence, type Review, type RubricVersion, type SubmissionSummary, type TaskV2 } from "@/lib/grading-v2";
 import { allV2 } from "@/lib/workspace-navigation";
+import { v3 } from "@/lib/learning";
 
 export type DetailStep = "settings" | "grading" | "results" | "evaluation";
 const statusName: Record<string, string> = { queued: "排队中", running: "正在批改", pending_review: "待教师复核", confirmed: "已确认", failed: "失败", completed: "草稿处理结束", partial_failed: "部分失败" };
+
+function rememberBatch(id?: string) {
+  const url = new URL(window.location.href);
+  if (id) url.searchParams.set("batch", id); else url.searchParams.delete("batch");
+  window.history.replaceState(null, "", url);
+}
 function Chart({ data }: { data: AnalyticsV2 }) {
   const dimensions = data.dimensions;
   if (data.analyzed === 0) return <p>当前统计口径下暂无可分析结果。</p>;
@@ -29,8 +36,8 @@ function Chart({ data }: { data: AnalyticsV2 }) {
 }
 
 
-export function AssignmentDetail({ assignment: initialAssignment, versions, initialTaskId, initialStep, onDirty, onChanged, onRoute }: {
-  assignment: Assignment; versions: RubricVersion[]; initialTaskId?: string; initialStep: DetailStep;
+export function AssignmentDetail({ assignment: initialAssignment, versions, initialTaskId, initialBatchId, initialStep, onDirty, onChanged, onRoute }: {
+  assignment: Assignment; versions: RubricVersion[]; initialTaskId?: string; initialBatchId?: string; initialStep: DetailStep;
   onDirty: (value: boolean) => void; onChanged: () => Promise<void>; onRoute: (step: DetailStep, taskId?: string) => void;
 }) {
   const [assignment, setAssignment] = useState(initialAssignment);
@@ -86,9 +93,17 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
     const timer = setTimeout(() => {
       refresh().catch(e => { if (!cancelled) setError(e.message); });
       if (initialTaskId) v2<TaskV2>(`tasks/${initialTaskId}`).then(value => { if (!cancelled) loadTask(value, false); }).catch(e => { if (!cancelled) setError(e.message); });
+      if (initialBatchId) {
+        const generation = batchGeneration.current;
+        v2<BatchV2>(`batches/${encodeURIComponent(initialBatchId)}`).then(value => {
+          if (cancelled || generation !== batchGeneration.current) return;
+          if (value.assignment_id !== initialAssignment.id) throw new Error("链接中的批次不属于当前作业任务");
+          setBatch(value);
+        }).catch(e => { if (!cancelled && generation === batchGeneration.current) { rememberBatch(); setError(e.message); } });
+      }
     }, 0);
     return () => { cancelled = true; mounted.current = false; clearTimeout(timer); };
-  }, [initialTaskId, loadTask, refresh]);
+  }, [initialTaskId, initialBatchId, initialAssignment.id, loadTask, refresh]);
   useEffect(() => {
     if (!task || !["queued", "running"].includes(task.status)) return;
     let cancelled = false;
@@ -109,10 +124,22 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
     setBusy(true); setError(""); setNotice("");
     try { await work(); return true; } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : "请求失败"); return false; } finally { if (mounted.current) setBusy(false); }
   }
-  async function submitOnce<T>(path: string, body?: unknown): Promise<T> {
-    const signature = path + JSON.stringify(body), key = pendingKeys.current.get(signature) || crypto.randomUUID();
+  async function submitOnce<T>(path: string, body?: unknown, version = "v2"): Promise<T> {
+    const signature = version + path + JSON.stringify(body), key = pendingKeys.current.get(signature) || crypto.randomUUID();
     pendingKeys.current.set(signature, key);
-    const result = await v2<T>(path, "POST", body, key); pendingKeys.current.delete(signature); return result;
+    const request = version === "v3" ? v3 : v2;
+    const result = await request<T>(path, "POST", body, key); pendingKeys.current.delete(signature); return result;
+  }
+  async function submitSingle(manual: boolean) {
+    if ((dirty || learningReviewDirty) && !window.confirm("当前复核或修改稿有未保存内容，打开新提交会放弃这些修改。继续？")) return;
+    await act(async () => {
+      ++openGeneration.current;
+      const body = { assignment_id: assignment.id, submission_label: label, text: source };
+      loadTask(await submitOnce<TaskV2>(manual ? "manual-submissions" : "tasks", body, manual ? "v3" : "v2"));
+      setSource("");
+      if (manual) setNotice("已打开人工批改。请逐项选择档位、填写理由并保存。");
+      await refresh();
+    });
   }
   async function openRecord(id: string) {
     if ((dirty || learningReviewDirty) && !window.confirm("当前复核或修改稿有未保存修改，放弃修改并打开其他记录？")) return;
@@ -121,12 +148,35 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
   }
   async function chooseBatch(id: string) {
     const generation = ++batchGeneration.current;
-    setAnalytics(null); setBatch(null);
+    setAnalytics(null); setBatch(null); rememberBatch();
     if (!id) return;
-    await act(async () => { const value = await v2<BatchV2>(`batches/${id}`); if (value.assignment_id !== assignment.id) throw new Error("该批次不属于当前作业任务"); if (mounted.current && generation === batchGeneration.current) setBatch(value); });
+    await act(async () => { const value = await v2<BatchV2>(`batches/${id}`); if (value.assignment_id !== assignment.id) throw new Error("该批次不属于当前作业任务"); if (mounted.current && generation === batchGeneration.current) { setBatch(value); rememberBatch(value.id); } });
+  }
+  async function submitBatch(manual: boolean) {
+    await act(async () => {
+      const value = await submitOnce<BatchV2>(manual ? "manual-batches" : "batches", { assignment_id: assignment.id, name: batchName, files }, manual ? "v3" : "v2");
+      ++batchGeneration.current;
+      setAnalytics(null); setBatch(value); rememberBatch(value.id); setFiles([]);
+      if (fileInput.current) fileInput.current.value = "";
+      go("results");
+      if (manual) setNotice(`已导入 ${value.total_count} 份作业，可从本批次逐份打开评分。`);
+      await refresh();
+    });
+  }
+  async function takeOverFailures() {
+    if (!batch || !window.confirm("将此批次当前失败的提交转人工？已确认、待复核和运行中的提交不会变化。")) return;
+    await act(async () => {
+      const result = await v3<{batch: BatchV2; converted_task_ids: string[]}>(`batches/${batch.id}/manual-failures`, "POST");
+      setBatch(result.batch);
+      if (task && result.converted_task_ids.includes(task.id)) loadTask(await v2<TaskV2>(`tasks/${task.id}`), false);
+      setNotice(`已将 ${result.converted_task_ids.length} 份失败提交转人工。`);
+      await refresh();
+    });
   }
   function editReview(index: number, fields: Partial<Review>) { setReview(review.map((row,i) => i === index ? { ...row, ...fields, reviewed: fields.reviewed ?? false } : row)); setDirty(true); }
-  const currentAssignment = assignment, assignmentId = assignment.id;
+  const completeReview = review.every(row => row.level_id && row.reason.trim());
+  const batchIndex = batch?.items.findIndex(item => item.task_id === task?.id) ?? -1;
+  const nextPending = batch && batchIndex >= 0 && [...batch.items.slice(batchIndex + 1), ...batch.items.slice(0, batchIndex)].find(item => item.status === "pending_review");
   const bound = versions.find(v => v.id === assignment.rubric_version_id);
   const canSubmit = assignment.state === "published" && !busy;
   const taskReadOnly = task?.status !== "pending_review" || !!task.replaced_by || busy;
@@ -150,11 +200,11 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
     <div role="tabpanel" id="detail-grading" aria-labelledby="detail-tab-grading" hidden={step!=="grading"}>
       {assignment.state!=="published" && <p className="v2-validation">当前任务尚未发布，请先在任务设置中保存并发布。<button onClick={() => go("settings")}>前往任务设置</button></p>}
       <div className="v2-detail-grid"><div>
-        <section className="v2-card"><h2>提交学生作业文本</h2><p>本次批改任务：{currentAssignment?.title || "请先在左侧选择已发布的作业任务"}</p>
-          <p>这里填写学生实际提交的答案，AI将依据本次任务要求和绑定标准生成评分草稿。</p>
+        <section className="v2-card"><h2>提交学生作业文本</h2><p>本次批改任务：{assignment.title}</p>
+          <p>粘贴学生作业后，可按绑定标准生成 AI 草稿，也可以直接人工批改。人工批改无需连接模型。</p>
           <label>匿名提交号<input value={label} onChange={e => setLabel(e.target.value)} maxLength={200} /></label>
           <label>作业正文<textarea aria-label="作业正文" rows={9} value={source} onChange={e => setSource(e.target.value)} placeholder="粘贴文本前请去除姓名、学号等身份信息" /></label>
-          <button className="v2-primary" disabled={!canSubmit || !source.trim()} onClick={() => void act(async () => { ++openGeneration.current; const value = await submitOnce<TaskV2>("tasks", { assignment_id: assignmentId, submission_label: label, text: source }); loadTask(value); setSource(""); await refresh(); })}>按当前作业标准生成草稿</button>
+          <div className="v2-actions"><button className="v2-primary" disabled={!canSubmit || !label.trim() || !source.trim()} onClick={() => void submitSingle(false)}>按当前作业标准生成草稿</button><button disabled={!canSubmit || !label.trim() || !source.trim()} onClick={() => void submitSingle(true)}>直接人工批改</button></div>
           <h3>批量 TXT / MD</h3>
           <label>批次名称<input value={batchName} onChange={e => setBatchName(e.target.value)} /></label>
           <label>选择多个文本文件<input ref={fileInput} type="file" multiple accept=".txt,.md" disabled={busy} onChange={e => {
@@ -170,7 +220,7 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
               })); setFiles(parsed); setNotice(`已解析${parsed.length}份文件，保留原始换行和字符。`);
             });
           }} /></label><p>已选 {files.length} 份</p>
-          <button disabled={!canSubmit || !files.length} onClick={() => void act(async () => { const value = await submitOnce<BatchV2>("batches", { assignment_id: assignmentId, name: batchName, files }); ++batchGeneration.current; setAnalytics(null); setBatch(value); setFiles([]); if (fileInput.current) fileInput.current.value = ""; go("results"); await refresh(); })}>创建批量任务</button>
+          <div className="v2-actions"><button disabled={!canSubmit || !files.length || !batchName.trim()} onClick={() => void submitBatch(false)}>创建批量任务</button><button disabled={!canSubmit || !files.length || !batchName.trim()} onClick={() => void submitBatch(true)}>导入为人工批次</button></div>
         </section>
 
         <section className="v2-card" aria-label="本次作业的提交记录"><h2>本次作业的提交记录</h2><p>单份与批量记录统一保留在此处，刷新后仍可打开。</p>
@@ -180,13 +230,14 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
           </tbody></table></div> : <p>暂无提交。可粘贴一份文本，或批量上传TXT / MD。</p>}
         </section>
       </div><div>
-        {task && <section className="v2-card" aria-label="动态评分与复核"><div className="v2-section-title"><h2>逐项复核 · {task.submission_label}</h2><span>{statusName[task.status]}</span></div>
+        {task && <section className="v2-card" aria-label="动态评分与复核"><div className="v2-section-title"><h2>逐项复核 · {task.submission_label}</h2><span>{task.source === "manual" && task.status === "pending_review" ? "待人工评分" : statusName[task.status]}</span></div>
           <p>{task.assignment_snapshot.title} · {task.rubric_snapshot.dimensions.length} 个维度 · 模型调用 {task.model_calls} 次 · 修正 {task.repair_rounds} 轮</p>
           {task.replaced_by && <p className="v2-validation">该记录已由重试替换，仅供历史查看。<button onClick={() => void openRecord(task.replaced_by!)}>打开最新重试</button></p>}{task.security_detail && <p className="v2-error">{task.security_detail}</p>}
           {task.error && <p className="v2-error">{task.error.code}：{task.error.message}</p>}
+          {task.status === "failed" && task.error?.code === "model_http_429" && <p>模型服务当前限流。可以直接转人工继续评分，或等配额恢复后再重试。</p>}
           {task.status === "failed" && <div className="v2-actions"><button disabled={busy || !!task.replaced_by} onClick={() => void act(async () => { loadTask(await submitOnce<TaskV2>(`tasks/${task.id}/retry`)); if (batch) setBatch(await v2<BatchV2>(`batches/${batch.id}`)); })}>重试本份</button><button disabled={busy || !!task.replaced_by} onClick={() => void act(async () => loadTask(await v2<TaskV2>(`tasks/${task.id}/manual`, "POST")))}>转人工批改</button></div>}
           <details><summary>冻结标准与任务要求</summary><p>{task.assignment_snapshot.instructions}</p><p>参考说明：{task.assignment_snapshot.reference_text || "未提供"}</p><p>量表版本：{task.rubric_version_id}</p><p className="v2-hash">原文 SHA-256：{task.input_version}<br />量表 SHA-256：{task.rubric_hash}<br />上下文 SHA-256：{task.context_hash}</p></details>
-          <details open={!!highlight}><summary>学生原文{highlight ? ` · 已定位第${highlight.paragraph}段` : ""}</summary><div className="v2-source" tabIndex={0}>{highlight ? <>{text.slice(0, highlight.start).join("")}<mark ref={evidenceMark}>{text.slice(highlight.start, highlight.end).join("")}</mark>{text.slice(highlight.end).join("")}</> : task.text}</div></details>
+          <details key={task.id} open={!!highlight || task.source === "manual"}><summary>学生原文{highlight ? ` · 已定位第${highlight.paragraph}段` : ""}</summary><div className="v2-source" tabIndex={0}>{highlight ? <>{text.slice(0, highlight.start).join("")}<mark ref={evidenceMark}>{text.slice(highlight.start, highlight.end).join("")}</mark>{text.slice(highlight.end).join("")}</> : task.text}</div></details>
           {review.map((row, index) => {
             const dimension = task.rubric_snapshot.dimensions.find(d => d.id === row.dimension_id);
             const draft = task.draft?.dimensions.find(d => d.dimension_id === row.dimension_id);
@@ -194,15 +245,22 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
               <legend>{dimension?.name} · 满分 {dimension?.max_score}</legend>
               <label>评分档位<select disabled={taskReadOnly} value={row.level_id || ""} onChange={e => editReview(index, { level_id: e.target.value })}><option value="">请选择档位</option>{task.rubric_snapshot.levels.map(level => <option value={level.id} key={level.id}>{level.label}（{level.percent}%）：{dimension?.criteria[level.id]}</option>)}</select></label>
               <label>复核理由<textarea disabled={taskReadOnly} rows={3} value={row.reason} onChange={e => editReview(index, { reason: e.target.value })} /></label>
-              <label className="v2-checkbox"><input type="checkbox" disabled={taskReadOnly} checked={row.reviewed} onChange={e => editReview(index, { reviewed: e.target.checked })} />已核查本维档位、理由与证据</label>
+              <label className="v2-checkbox"><input type="checkbox" disabled={taskReadOnly || !row.level_id || !row.reason.trim()} checked={row.reviewed} onChange={e => editReview(index, { reviewed: e.target.checked })} />已核查本维档位、理由与证据</label>
               <p>最近保存得分：{row.score ?? "尚未计算"}{dirty ? "（有修改，保存后由后端重算）" : ""}</p>
               {draft?.review_note && <p>待核查：{draft.review_note}</p>}
               {draft?.evidence.map((ref, i) => <button type="button" disabled={false} key={i} className="v2-quote" onClick={() => setHighlight({ ...ref })}>定位证据：「{ref.quote}」</button>)}
             </fieldset>;
           })}
           {task.review && <p className="v2-total">最近保存总分：<strong>{task.review.total ?? "待计算"}</strong> / 100.00</p>}
-          {task.status === "pending_review" && !task.replaced_by && <div className="v2-actions"><button disabled={busy} onClick={() => void act(async () => { loadTask(await v2<TaskV2>(`tasks/${task.id}/review`, "PATCH", { ...versionFields(task), dimensions: review.map(({ dimension_id, level_id, reason, reviewed }) => ({ dimension_id, level_id, reason, reviewed })) })); await refresh(); setNotice("复核已保存，分值由后端重算。"); })}>保存复核并重算</button>
-            <button className="v2-primary" disabled={busy || dirty || !review.length || review.some(row => !row.reviewed)} onClick={() => void act(async () => { loadTask(await v2<TaskV2>(`tasks/${task.id}/confirm`, "POST", versionFields(task))); if (batch) setBatch(await v2<BatchV2>(`batches/${batch.id}`)); await refresh(); setNotice("教师已确认，已写入不可变记录。"); })}>确认并归档</button></div>}
+          {task.status === "pending_review" && !task.replaced_by && <div className="v2-actions"><button disabled={busy} onClick={() => void act(async () => {
+            const fields = { ...versionFields(task), dimensions: review.map(({ dimension_id, level_id, reason, reviewed }) => ({ dimension_id, level_id: level_id || null, reason, reviewed })) };
+            const saved = completeReview ? await v2<TaskV2>(`tasks/${task.id}/review`, "PATCH", fields) : await v3<TaskV2>(`tasks/${task.id}/review-progress`, "PATCH", fields);
+            loadTask(saved);
+            if (batch) setBatch(await v2<BatchV2>(`batches/${batch.id}`));
+            await refresh(); setNotice(completeReview ? "复核已保存，分值由后端重算。" : "进度已保存，补齐各维档位和理由后才会计分。");
+          })}>{completeReview ? "保存复核并重算" : "保存评分进度"}</button>
+            <button className="v2-primary" disabled={busy || dirty || !review.length || !completeReview || review.some(row => !row.reviewed)} onClick={() => void act(async () => { loadTask(await v2<TaskV2>(`tasks/${task.id}/confirm`, "POST", versionFields(task))); if (batch) setBatch(await v2<BatchV2>(`batches/${batch.id}`)); await refresh(); setNotice("教师已确认，已写入不可变记录。"); })}>确认并归档</button></div>}
+          {batchIndex >= 0 && <div className="v2-actions"><button disabled={busy} onClick={() => go("results")}>返回本批次</button>{nextPending && <button disabled={busy} onClick={() => void openRecord(nextPending.task_id)}>下一份待复核</button>}</div>}
           {task.status === "confirmed" && <a href={`/api/v2/tasks/${task.id}/export`} download>下载确认记录 JSON</a>}
         </section>}
 
@@ -213,8 +271,9 @@ export function AssignmentDetail({ assignment: initialAssignment, versions, init
     <div role="tabpanel" id="detail-results" aria-labelledby="detail-tab-results" hidden={step!=="results"}>
         <section className="v2-card"><h2>同次作业的进度与学情</h2>
           <label>历史批次<select disabled={busy} value={batch?.id || ""} onChange={e => void chooseBatch(e.target.value)}><option value="">请选择批次</option>{batches.filter(b => b.assignment_id === assignment.id).map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
-          {batch && <><p>{statusName[batch.status]} · 共 {batch.total_count} 份 · 处理结束 {batch.finished_count} · 教师确认 {batch.confirmed_count} · 失败 {batch.failed_count}</p>
-            <div className="v2-table-wrap"><table><thead><tr><th>匿名提交号</th><th>状态</th><th>最近保存分数</th><th>操作</th></tr></thead><tbody>{batch.items.map(item => <tr key={item.task_id}><td>{item.submission_label}</td><td>{statusName[item.status]}</td><td>{item.total ?? "—"}</td><td><button disabled={busy} onClick={() => void openRecord(item.task_id)}>打开复核</button></td></tr>)}</tbody></table></div>
+          {batch && <><p>{batch.grading_mode === "manual" ? "人工批次" : `${statusName[batch.status]} · 处理结束 ${batch.finished_count}`} · 共 {batch.total_count} 份 · 待复核 {batch.pending_review_count} · 教师确认 {batch.confirmed_count} · 失败 {batch.failed_count}</p>
+            {batch.failed_count > 0 && <button disabled={busy} onClick={() => void takeOverFailures()}>将本批次失败项转人工</button>}
+            <div className="v2-table-wrap"><table><thead><tr><th>匿名提交号</th><th>状态</th><th>最近保存分数</th><th>操作</th></tr></thead><tbody>{batch.items.map(item => <tr key={item.task_id}><td>{item.submission_label}</td><td>{item.status === "pending_review" && item.source === "manual" ? "待人工评分" : statusName[item.status]}</td><td>{item.total ?? "—"}</td><td><button disabled={busy} onClick={() => void openRecord(item.task_id)}>打开复核</button></td></tr>)}</tbody></table></div>
             <label>统计口径<select value={basis} onChange={e => setBasis(e.target.value)}><option value="confirmed">仅教师确认结果</option><option value="working">临时预览（含未确认结果）</option></select></label>
             {analytics && <><p className={analytics.provisional ? "v2-error" : "v2-validation"}>{analytics.provisional ? "临时统计，包含未确认草稿或复核" : "确认统计，只使用不可变确认记录"} · 已分析 {analytics.analyzed} / {analytics.submitted} · 排除 {analytics.excluded} · 均分 {analytics.average_score ?? "暂无"}</p><Chart data={analytics} />
               {analytics.dimensions.map(d => <p key={d.id}>{d.name}：平均 {d.average_score ?? "暂无"} / {d.max_score}，得分率 {d.scoring_rate ?? "暂无"}%</p>)}

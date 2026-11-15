@@ -141,14 +141,162 @@ def test_failed_audit_preserves_primary_and_requires_teacher(store, settings, mo
     assert service.confirm(task["id"], versions(final))["status"] == "confirmed"
 
 
-def test_audit_timeout_and_manual_takeover_can_finish(store, settings):
+def test_audit_deadline_keeps_validated_draft_and_teacher_gate(store, settings):
     service, learning, _, _, task = setup(store, retrieval=False)
-    final, _ = run(service, task, replace(settings, task_timeout=.05), "timeout")
-    assert final["status"] == "failed" and final["text"] == task["text"]
-    assert learning.detail(task["id"])["audit"]["status"] == "failed"
-    manual = service.manual(task["id"]); reviewed = service.review(task["id"], review_body(manual))
+    final, provider = run(service, task, replace(settings, task_timeout=.3), "timeout")
+    assert provider.audit_inputs and final["status"] == "pending_review"
+    assert final["text"] == task["text"] and final["draft"]["total"] == "100.00"
+    assert all(row["needs_review"] for row in final["draft"]["dimensions"])
+    assert learning.detail(task["id"])["audit"]["error_code"] == "audit_timeout"
+    reviewed = service.review(task["id"], review_body(final))
+    with pytest.raises(V2Error) as failure:
+        service.confirm(task["id"], versions(reviewed))
+    assert failure.value.code == "AUDIT_REVIEW_REQUIRED"
     learning.acknowledge(task["id"], {**versions(reviewed), "note": "超时后人工完成"})
     assert service.confirm(task["id"], versions(reviewed))["status"] == "confirmed"
+
+
+def test_primary_timeout_does_not_expose_an_unvalidated_draft(store, settings):
+    service, learning, _, _, task = setup(store, retrieval=False)
+
+    class SlowPrimary:
+        async def complete(self, messages, tools):
+            await asyncio.sleep(5)
+
+    asyncio.run(DynamicRunner(service, SlowPrimary(), replace(settings, task_timeout=.03), asyncio.Semaphore(3)).run(task["id"]))
+    final = service.task(task["id"])
+    assert final["status"] == "failed" and final["draft"] is None
+    assert final["error"]["code"] == "task_timeout" and final["input_version"] == task["input_version"]
+    assert "audit" not in learning.detail(task["id"])
+
+
+def test_direct_manual_submission_and_revision_work_without_model(store, settings):
+    class NoNetwork:
+        async def complete(self, messages, tools):
+            pytest.fail("人工批改不得调用模型")
+
+    app = create_app(settings=replace(settings, api_key=""), store=store, provider=NoNetwork())
+    service, learning = app.state.v2_service, app.state.learning
+    _, assignment = configured(service)
+    doc = learning.add_document(assignment["course_id"], upload())
+    learning.save_policy(assignment["id"], {"expected_revision": 0, "retrieval_enabled": True, "audit_enabled": True})
+    text = "\ufeff🧪 人工评分原文\r\n第二行"
+    body = {"assignment_id": assignment["id"], "submission_label": "manual-01", "text": text}
+    # Missing active materials must not block direct human grading.
+    learning.archive_document(doc["id"], doc["revision"], True)
+    with TestClient(app) as client:
+        headers = {"Idempotency-Key": "manual-01"}
+        assert client.post("/api/v2/tasks", json=body, headers=headers).status_code == 503
+        response = client.post("/api/v3/manual-submissions", json=body, headers=headers)
+        assert response.status_code == 201
+        task = response.json()
+        assert task["status"] == "pending_review" and task["source"] == task["grading_mode"] == "manual"
+        assert task["text"] == text and task["input_version"] == hashlib.sha256(text.encode()).hexdigest()
+        assert task["draft"] is None and task["review"]["total"] is None and task["model_calls"] == 0
+        assert client.post("/api/v3/manual-submissions", json=body, headers=headers).json()["id"] == task["id"]
+        assert client.post("/api/v3/manual-submissions", json={**body, "text": "changed"}, headers=headers).status_code == 409
+        path = f"/api/v2/tasks/{task['id']}"
+        assert client.post(path + "/confirm", json=versions(task)).status_code == 409
+        saved = client.patch(path + "/review", json=review_body(task)).json()
+        confirmed = client.post(path + "/confirm", json=versions(saved)).json()
+        assert confirmed["status"] == "confirmed" and confirmed["review"]["total"] == "70.00"
+        export = client.get(path + "/export").content
+        response = client.post(f"/api/v3/tasks/{task['id']}/revisions", json={"text": text + "修改稿", "manual": True}, headers=headers)
+        assert response.status_code == 202
+        revision = response.json()
+        assert revision["status"] == "pending_review" and revision["model_calls"] == 0
+        compared = client.get(f"/api/v3/tasks/{revision['id']}/comparison").json()
+        assert compared["comparable"] and compared["changes"] and compared["total_delta"] is None
+        assert client.get(path + "/export").content == export
+
+
+def test_manual_revision_of_audited_draft_retains_snapshot_without_ai_gate(store, settings):
+    service, learning, _, _, task = setup(store)
+    task, _ = run(service, task, settings)
+    revision = learning.revise(task["id"], task["text"] + "修改", "manual-revision", manual=True)
+    assert revision["learning_snapshot"] == task["learning_snapshot"]
+    assert "audit" not in learning.detail(revision["id"])
+    saved = service.review(revision["id"], review_body(revision))
+    assert service.confirm(revision["id"], versions(saved))["status"] == "confirmed"
+    assert learning.comparison(revision["id"])["total_delta"] == "-30.00"
+
+
+def test_manual_batch_import_is_atomic_and_works_without_model(store, settings):
+    app = create_app(settings=replace(settings, api_key=""), store=store)
+    service = app.state.v2_service
+    _, assignment = configured(service)
+    files = [{"filename": f"{i}.txt", "submission_label": f"anon-{i}", "text": "\ufeff🧪 作业\r\n正文"} for i in range(2)]
+    data = {"assignment_id": assignment["id"], "name": "人工批次", "files": files}
+    headers = {"Idempotency-Key": "batch-input"}
+    with TestClient(app) as client:
+        bad = {**data, "files": [files[0], {**files[1], "text": "  "}]}
+        assert client.post("/api/v3/manual-batches", json=bad, headers=headers).status_code == 422
+        assert service.list("v2_batches")["total"] == 0 and service.submissions(assignment["id"])["total"] == 0
+        result = client.post("/api/v3/manual-batches", json=data, headers=headers)
+        assert result.status_code == 201
+        batch = result.json()
+        assert batch["grading_mode"] == "manual" and batch["pending_review_count"] == 2
+        for item in batch["items"]:
+            task = service.task(item["task_id"])
+            assert task["source"] == "manual" and task["model_calls"] == 0 and task["text"] == files[0]["text"]
+        assert client.post("/api/v3/manual-batches", json=data, headers=headers).json()["id"] == batch["id"]
+        assert client.post("/api/v3/manual-batches", json={**data, "name": "另一批"}, headers=headers).status_code == 409
+        assert service.batch(batch["id"])["total_count"] == 2
+
+
+def test_batch_takeover_leaves_other_states_and_replaced_rows_unchanged(store):
+    service = RubricService(store)
+    _, assignment = configured(service)
+    batch = service.submit({"assignment_id": assignment["id"], "name": "mixed", "files": [
+        {"filename": f"{i}.txt", "submission_label": str(i), "text": "作业"} for i in range(4)
+    ]}, "mixed", batch=True)
+    failed, old, confirmed, active = [i["task_id"] for i in batch["items"]]
+    for row in (failed, old, confirmed):
+        service.change(row, {"status": "failed", "error": {"code": "model_http_429", "message": "限流"}}, "failed")
+    retry = service.retry(old, "retry")["id"]
+    reviewed = service.review(confirmed, review_body(service.manual(confirmed)))
+    service.confirm(confirmed, versions(reviewed))
+    record = service.store.export_task(confirmed)
+    outcome = service.manual_batch_failures(batch["id"])
+    assert outcome["converted_task_ids"] == [failed] and outcome["batch"]["failed_count"] == 0
+    assert service.task(failed)["error"]["code"] == "model_http_429"
+    assert service.task(failed)["trace"][-1]["kind"] == "manual_takeover"
+    assert service.task(old)["status"] == "failed"
+    assert service.task(retry)["status"] == service.task(active)["status"] == "queued"
+    assert service.store.export_task(confirmed) == record
+    assert service.manual_batch_failures(batch["id"])["converted_task_ids"] == []
+
+
+def test_review_progress_persists_incomplete_rows_and_blocks_export(store, settings):
+    app = create_app(settings=settings, store=store, provider=LearningTestProvider())
+    service = app.state.v2_service
+    _, assignment = configured(service)
+    batch = service.submit({"assignment_id": assignment["id"], "name": "progress", "files": [
+        {"filename": "a.txt", "submission_label": "anon", "text": "作业"}
+    ]}, "progress", batch=True, manual=True)
+    task = service.task(batch["items"][0]["task_id"])
+    payload = review_body(task)
+    payload["dimensions"][1].update(level_id=None, reason="后续核查", reviewed=False)
+    progress = f"/api/v3/tasks/{task['id']}/review-progress"
+    confirmation = f"/api/v2/tasks/{task['id']}/confirm"
+    export = f"/api/v2/batches/{batch['id']}/export-csv"
+    with TestClient(app) as client:
+        invalid = deepcopy(payload)
+        invalid["dimensions"][1]["reviewed"] = True
+        assert client.patch(progress, json=invalid).status_code == 422
+        response = client.patch(progress, json=payload)
+        assert response.status_code == 200
+        saved = response.json()
+        assert saved["review"]["total"] is None and saved["review"]["dimensions"][1]["reason"] == "后续核查"
+        assert saved["review"]["dimensions"][0]["reviewed"] is True
+        assert client.patch(progress, json=payload).status_code == 409
+        assert client.post(confirmation, json=versions(saved)).status_code == 409
+        assert service.analytics(batch["id"], "working")["analyzed"] == 0
+        assert client.get(export).status_code == 409
+        complete = client.patch(progress, json=review_body(saved)).json()
+        assert complete["review"]["total"] == "70.00"
+        assert client.post(confirmation, json=versions(complete)).status_code == 200
+        assert "70.00" in client.get(export).text
 
 
 def test_audit_ack_invalidated_by_new_review_revision(store, settings):

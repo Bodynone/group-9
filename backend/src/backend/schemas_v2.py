@@ -172,3 +172,14 @@ class ReviewDimension(StrictModel):
 
 class ReviewUpdate(Versions):
     dimensions: list[ReviewDimension] = Field(min_length=1, max_length=12)
+
+
+class ReviewProgressDimension(StrictModel):
+    dimension_id: str
+    level_id: str | None
+    reason: str = Field(max_length=10000)
+    reviewed: StrictBool
+
+
+class ReviewProgress(Versions):
+    dimensions: list[ReviewProgressDimension] = Field(min_length=1, max_length=12)

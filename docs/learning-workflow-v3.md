@@ -2,6 +2,15 @@
 
 版本YJ-LEARNING-3.0，2026-10-23。本次统一集成，不另设成员分工；旧WBS只作为历史基线。实际测试及运行证据见[验收记录](learning-acceptance-20261023.md)。
 
+2026-11-15补充：可在「提交与复核」直接批改单份作业，也可人工批改修改稿。两种操作均不调用模型。教师逐项选档、填写理由并保存，服务端重算；只有逐项核查并确认后才归档。
+
+### 批量交付和可恢复的教师复核
+
+- 在「提交与复核」选择 TXT/MD 后，选择 AI 批量任务或「导入为人工批次」。人工导入复用文件、容量、匿名编号及冻结量表校验，在同一事务中创建批次和待评分任务；一份不合法即整批回滚。重放相同幂等键不会重复导入。
+- 已有 AI 批次可以把当前失败项转为人工。只处理批次中当前失败的任务，运行中、已确认、待复核以及被重试替换的旧任务保持原状。保留原任务 ID、错误以及轨迹；如原任务启用了审校，仍按已有门槛记录人工处理。
+- 允许保存未完成的档位和理由。服务端按冻结量表校验完整维度集合，并用复核版本号拒绝旧页面覆盖。遗漏档位或理由时，不计算分数、不进入临时统计，也不能确认或导出。补齐后仍由后端计分；归档和 CSV 只使用教师明确确认的成绩。
+- 从批次进入某份作业，可直接切到下一份待复核或返回批次。刷新后可恢复所选批次；跨作业的批次链接会被拒绝。
+
 ## 已实现能力与入口
 
 | 能力 | 入口 | 行为 |
@@ -52,7 +61,7 @@ Provider新增可选MODEL_MAX_OUTPUT_TOKENS（默认8192）及MODEL_MIN_REQUEST_
 
 审校通过同一模型的独立消息上下文完成，不等同两位独立专家。输入只有学生文本、教师标准/任务和检索片段，排除首轮分数、档位和理由。审校须返回完整动态维度、合法档位、理由和学生原文引用；后端实际重新定位引用并以Decimal计分。
 
-审校不能改首轮成绩。档位不同即标争议。格式错误、捏造引用、无剩余调用预算或调用失败时保留首轮合规草稿，标审校失败。整体超时终止任务，保留输入供显式重试或人工接管；人工接管同样可记录审校未完成的处理依据。
+审校不能改首轮成绩。档位不同即标争议。格式错误、捏造引用、无剩余预算、限流或超时时，保留首轮合规草稿并标记审校失败。审校只使用首轮结束后的剩余时间；首轮未通过校验即超时，仍标记任务失败，保留输入供显式重试或人工接管。进程关闭引起的取消仍按任务中断处理。
 
 审校有分歧或失败时，教师须先保存逐项复核，再填写处理说明。说明绑定review_revision，继续修改复核后需重新记录。确认记录保存当时资料、检索、审校和处理快照，确认后不可写。未开启增强的旧确认记录格式不变。
 
@@ -92,8 +101,12 @@ Provider新增可选MODEL_MAX_OUTPUT_TOKENS（默认8192）及MODEL_MIN_REQUEST_
 | /assignments/{id}/policy | GET / PUT，修订号与retrieval_enabled/audit_enabled |
 | /assignments/{id}/review-queue，/metrics | GET争议排序与运行观测 |
 | /tasks/{id}/learning | GET检索、审校、建议和稿次 |
+| /manual-submissions | POST单份人工批改，使用与v2单份提交相同的正文及Idempotency-Key，201返回待人工评分任务，不检查模型配置 |
+| /manual-batches | POST人工批次，与v2批量请求结构一致，使用Idempotency-Key；201，不调用模型 |
+| /batches/{id}/manual-failures | POST转人工，返回当前批次和本次转人工的任务 ID 列表；没有当前失败项时返回空列表 |
+| /tasks/{id}/review-progress | PATCH保存部分复核，维度结构与v2复核一致，但未完成的level_id可为null、理由可为空；不允许将未完成维度勾为已核查 |
 | /tasks/{id}/audit-acknowledgment | POST三类版本、复核修订和note |
-| /tasks/{id}/revisions | POST text与Idempotency-Key，202新提交 |
+| /tasks/{id}/revisions | POST text与Idempotency-Key，202新提交；可选布尔manual（默认false），true时打开空白人工评分，不触发模型 |
 | /tasks/{id}/comparison | GET后端分差及字符修改 |
 | /evaluation-suites，/evaluation-suites/{id} | POST创建，GET列表/详情 |
 | /evaluation-suites/{id}/samples | POST task_id与expected_revision |
@@ -105,6 +118,8 @@ Provider新增可选MODEL_MAX_OUTPUT_TOKENS（默认8192）及MODEL_MIN_REQUEST_
 | /evaluation-runs/{id}/rows/{index}/evidence-review | POST人工核查声明、supported及依据 |
 
 错误沿用v2结构：404资源不存在，409状态/版本/幂等冲突，422非法输入或参考门禁，413资料超限，503模型未配置。未知字段与布尔冒充修订号等输入拒绝。
+
+直接人工批改只绑定已发布任务和评分标准，独立于课程检索与审校设置；从旧稿手工录入修改稿时，仍保留原任务、标准及已有资料快照以追溯评分依据。人工入口不生成AI草稿或审校记录，也不改变原稿和既有确认记录。AI任务失败后转人工仍沿用原有审校处理要求。
 
 ## 复现
 

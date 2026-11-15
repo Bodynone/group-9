@@ -296,31 +296,39 @@ class RubricService:
             self.db.execute("INSERT INTO request_keys VALUES (?,?,?,?)", (scope, key, request_hash, identifier))
             return identifier
 
-    def submit(self, body, key, batch=False):
+    def submit(self, body, key, batch=False, *, manual=False):
         def create():
             assignment = self.get("assignments", body["assignment_id"])
             if assignment["state"] != "published":
                 raise V2Error("ASSIGNMENT_NOT_PUBLISHED", "请先发布作业")
             context = self.context(assignment, self.get("rubric_versions", assignment["rubric_version_id"]))
-            if self.learning:
+            if self.learning and not manual:
                 snapshot = self.learning.freeze(assignment)
                 if snapshot:
                     context["learning_snapshot"] = snapshot
             if not batch:
-                return self._create_task(body, context)["id"]
+                task = self._create_task(body, context)
+                if manual:
+                    self._start_manual(task, context, direct=True)
+                return task["id"]
             self.nonblank(body["name"])
             if sum(len(file["text"].encode("utf-8")) for file in body["files"]) > 2000000:
                 raise V2Error("INPUT_LIMIT_EXCEEDED", "每批正文最多2000000字节", 413)
             obj = self.put("v2_batches", {"id": str(uuid4()), "assignment_id": assignment["id"], "name": body["name"],
-                                       "rubric_version_id": context["rubric_version_id"], "context_hash": context["context_hash"], "created_at": now()})
+                                       "rubric_version_id": context["rubric_version_id"], "context_hash": context["context_hash"], "created_at": now(),
+                                       **({"grading_mode": "manual"} if manual else {})})
             for position, file in enumerate(body["files"]):
                 self.nonblank(file["filename"])
                 task = self._create_task(file, context)
                 task["filename"] = file["filename"]
-                self.store._save(task)
+                if manual:
+                    self._start_manual(task, context, direct=True)
+                else:
+                    self.store._save(task)
                 self.db.execute("INSERT INTO v2_batch_items VALUES (?,?,?)", (obj["id"], position, task["id"]))
             return obj["id"]
-        identifier = self._request("batch" if batch else "task", key, body, create)
+        scope = ("manual_batch" if batch else "manual_submission") if manual else ("batch" if batch else "task")
+        identifier = self._request(scope, key, body, create)
         return self.batch(identifier) if batch else self.task(identifier)
 
     def _writable(self, task):
@@ -350,7 +358,7 @@ class RubricService:
         if body["expected_review_revision"] != task.get("review_revision", 0):
             raise V2Error("REVISION_CONFLICT", "复核已被其他页面更新，请重新加载")
 
-    def review(self, identifier, body):
+    def review(self, identifier, body, *, allow_incomplete=False):
         from .tools_v2 import DynamicToolbox
         with self.store.transaction():
             task = self.task(identifier)
@@ -358,18 +366,31 @@ class RubricService:
             self.versions(task, body)
             if task["status"] != "pending_review":
                 raise V2Error("STATE_CONFLICT", "仅待复核任务可以修改")
-            calculated = DynamicToolbox(task).calculate_scores(body["dimensions"])
-            if not calculated["ok"]:
-                raise V2Error("RUBRIC_INVALID", calculated["errors"][0], 422)
             entries = {d["dimension_id"]: d for d in body["dimensions"]}
-            dimensions = []
-            for score in calculated["dimensions"]:
-                entry = entries[score["dimension_id"]]
-                self.nonblank(entry["reason"])
-                dimensions.append({**entry, "score": score["score"]})
+            order = [d["id"] for d in task["rubric_snapshot"]["dimensions"]]
+            if len(entries) != len(body["dimensions"]) or set(entries) != set(order):
+                raise V2Error("RUBRIC_INVALID", "复核必须包含量表中的每个维度，且不得重复", 422)
+            levels = {l["id"] for l in task["rubric_snapshot"]["levels"]}
+            for entry in entries.values():
+                level = entry["level_id"]
+                if level is not None and level not in levels:
+                    raise V2Error("RUBRIC_INVALID", "档位不属于冻结的评分标准", 422)
+                if not allow_incomplete:
+                    self.nonblank(entry["reason"])
+                if (entry["reviewed"] or not allow_incomplete) and (level is None or not entry["reason"].strip()):
+                    raise V2Error("INCOMPLETE_REVIEW", "请先选择档位并填写理由", 422)
+            complete = all(e["level_id"] is not None and e["reason"].strip() for e in entries.values())
+            total, amounts = None, {}
+            if complete:
+                calculated = DynamicToolbox(task).calculate_scores(body["dimensions"])
+                if not calculated["ok"]:
+                    raise V2Error("RUBRIC_INVALID", calculated["errors"][0], 422)
+                total = calculated["total"]
+                amounts = {s["dimension_id"]: s["score"] for s in calculated["dimensions"]}
+            dimensions = [{**entries[key], "score": amounts.get(key)} for key in order]
             original = self.store._get(identifier)
-            original.update(api_version=2, draft=task.get("draft"), review={"dimensions": dimensions, "total": calculated["total"]}, review_revision=task["review_revision"] + 1, updated_at=now())
-            self.store._append_trace(original, "teacher_review", "calculate_scores")
+            original.update(api_version=2, draft=task.get("draft"), review={"dimensions": dimensions, "total": total}, review_revision=task["review_revision"] + 1, updated_at=now())
+            self.store._append_trace(original, "teacher_review" if complete else "teacher_review_progress", "calculate_scores" if complete else None)
             self.store._save(original)
         return self.task(identifier)
 
@@ -399,21 +420,42 @@ class RubricService:
             self.db.execute("INSERT INTO records VALUES (?,?,?)", (record["record_id"], identifier, canonical(record)))
         return self.task(identifier)
 
+    def _start_manual(self, original, context, *, direct=False):
+        """Initialize a blank teacher review inside the caller's transaction."""
+        original.update(api_version=2, status="pending_review", source="manual", updated_at=now(), review={"total": None, "dimensions": [
+            {"dimension_id": d["id"], "level_id": None, "score": None, "reason": "", "reviewed": False}
+            for d in context["rubric_snapshot"]["dimensions"]]})
+        if direct:
+            original["grading_mode"] = "manual"
+        self.store._append_trace(original, "manual_submission" if direct else "manual_takeover")
+        self.store._save(original)
+
     def manual(self, identifier):
         with self.store.transaction():
             task = self.task(identifier)
             self._writable(task)
             if task["status"] != "failed":
                 raise V2Error("STATE_CONFLICT", "仅失败任务可以转人工")
-            original = self.store._get(identifier)
-            original.update(api_version=2, status="pending_review", source="manual", updated_at=now(), review={"total": None, "dimensions": [
-                {"dimension_id": d["id"], "level_id": None, "score": None, "reason": "", "reviewed": False}
-                for d in task["rubric_snapshot"]["dimensions"]]})
-            self.store._append_trace(original, "manual_takeover")
-            self.store._save(original)
-            if self.learning:
-                self.learning.manual_audit(task)
+            self._take_over(task)
         return self.task(identifier)
+
+    def _take_over(self, task):
+        self._start_manual(self.store._get(task["id"]), task)
+        if self.learning:
+            self.learning.manual_audit(task)
+
+    def manual_batch_failures(self, identifier):
+        """Move only the current failed rows; retries and review writes serialize with this action."""
+        with self.store.transaction():
+            batch = self.batch(identifier)
+            converted = []
+            for item in batch["items"]:
+                if item["status"] == "failed":
+                    task = self.task(item["task_id"])
+                    self._writable(task)
+                    self._take_over(task)
+                    converted.append(task["id"])
+            return {"batch": self.batch(identifier), "converted_task_ids": converted}
 
     def retry(self, identifier, key):
         def create():
@@ -451,7 +493,8 @@ class RubricService:
                 "failed" if counts["failed_count"] == len(tasks) else "partial_failed" if counts["failed_count"] else "completed")
             return {**obj, "status": status, "total_count": len(tasks), "finished_count": len(tasks) - active, **counts,
                     "items": [{"task_id": t["id"], "submission_label": t["submission_label"], "filename": t.get("filename", ""),
-                               "status": t["status"], "total": (t.get("review") or t.get("draft") or {}).get("total")} for t in tasks]}
+                               "status": t["status"], "total": (t.get("review") or t.get("draft") or {}).get("total"),
+                               "source": t.get("source")} for t in tasks]}
 
     def analytics(self, identifier, basis="confirmed"):
         with self.store._snapshot():

@@ -21,7 +21,7 @@ export type TaskV2 = {
   id: string; status: "queued" | "running" | "pending_review" | "failed" | "confirmed";
   text: string; submission_label: string; input_version: string; rubric_hash: string; context_hash: string;
   rubric_version_id: string; rubric_snapshot: Definition; assignment_snapshot: { id?: string; course_id?: string; title: string; instructions: string; reference_text: string };
-  review_revision: number; source: string; model_calls: number; repair_rounds: number;
+  review_revision: number; source: string; grading_mode?: "manual"; model_calls: number; repair_rounds: number;
   security_detail?: string; error: null | { code: string; message: string };
   draft: null | { total: string; dimensions: (Review & { evidence: Evidence[]; needs_review: boolean; review_note: string })[] };
   review: null | { total: string | null; dimensions: Review[] };
@@ -34,7 +34,8 @@ export type SubmissionSummary = {
 export type BatchV2 = {
   id: string; name: string; status: string; assignment_id: string; total_count: number; finished_count: number;
   confirmed_count: number; failed_count: number;
-  items: { task_id: string; submission_label: string; filename: string; status: string; total: string | null }[];
+  pending_review_count: number; grading_mode?: "manual";
+  items: { task_id: string; submission_label: string; filename: string; status: string; total: string | null; source?: string }[];
 };
 export type AnalyticsV2 = {
   basis: string; provisional: boolean; submitted: number; analyzed: number; confirmed: number; excluded: number;

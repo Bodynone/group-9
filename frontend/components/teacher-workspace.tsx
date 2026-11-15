@@ -21,6 +21,7 @@ export function TeacherWorkspace() {
   const [courseId, setCourseId] = useState("");
   const [assignmentId, setAssignmentId] = useState("");
   const [taskId, setTaskId] = useState<string>();
+  const [batchId, setBatchId] = useState<string>();
   const [initialStep, setInitialStep] = useState<DetailStep>("grading");
   const [focusVersion, setFocusVersion] = useState<string>();
   const [creating, setCreating] = useState(false);
@@ -54,6 +55,7 @@ export function TeacherWorkspace() {
     async function location() {
       const ticket = ++navigation.current;
       const params = new URLSearchParams(window.location.search), id = params.get("task"), owner = params.get("assignment");
+      const batch = params.get("batch") || undefined;
       dirty.current = false; formDirty.current = false; setCreating(false); setForm(emptyForm);
       if (params.get("view") === "standards") { setFocusVersion(params.get("version") || undefined); setPage("standards"); return; }
       if (id) {
@@ -62,9 +64,9 @@ export function TeacherWorkspace() {
           if (cancelled || ticket !== navigation.current) return;
           if (!value.assignment_snapshot.id) { window.location.replace(`/legacy?task=${encodeURIComponent(id)}`); return; }
           if (owner && owner !== value.assignment_snapshot.id) throw new Error("链接中的作业任务与提交记录不匹配，请从作业列表进入。");
-          setAssignmentId(value.assignment_snapshot.id); setTaskId(id); setInitialStep(stepValue(params.get("step"))); setPage("detail");
+          setAssignmentId(value.assignment_snapshot.id); setTaskId(id); setBatchId(batch); setInitialStep(stepValue(params.get("step"))); setPage("detail");
         } catch (e) { if (!cancelled && ticket === navigation.current) { setError(e instanceof Error ? e.message : "无法打开历史提交"); setPage("assignments"); } }
-      } else if (owner) { setAssignmentId(owner); setTaskId(undefined); setInitialStep(stepValue(params.get("step"))); setPage("detail"); }
+      } else if (owner) { setAssignmentId(owner); setTaskId(undefined); setBatchId(batch); setInitialStep(stepValue(params.get("step"))); setPage("detail"); }
       else setPage("assignments");
     }
     const timer = setTimeout(() => { reload().catch(e => { if (!cancelled) setError(e.message); }).finally(() => { if (!cancelled) setLoading(false); }); void location(); }, 0);
@@ -80,7 +82,7 @@ export function TeacherWorkspace() {
   }
   function openAssignment(assignment: Assignment) {
     if (!canLeave()) return;
-    navigation.current++; dirty.current = false; formDirty.current = false; setCreating(false); setTaskId(undefined); setAssignmentId(assignment.id); setPage("detail"); setError("");
+    navigation.current++; dirty.current = false; formDirty.current = false; setCreating(false); setTaskId(undefined); setBatchId(undefined); setAssignmentId(assignment.id); setPage("detail"); setError("");
     const step = assignment.state === "published" ? "grading" : "settings"; setInitialStep(step);
     address(new URLSearchParams({ assignment: assignment.id, step }));
   }
@@ -99,7 +101,7 @@ export function TeacherWorkspace() {
       {error && <p role="alert" className="v2-error">{error}</p>}<div role="status" className="v2-notice">{notice}</div>
       {loading ? <p role="status">正在读取课程和作业任务…</p> : page === "standards" ? <StandardsLibrary versions={versions} reload={reload} onDirty={changed} onTasks={useVersion} initialVersion={focusVersion} />
         : page === "detail" ? currentAssignment ? <><button className="v2-back" onClick={() => navigate("assignments")}>返回作业任务列表</button>
-          <AssignmentDetail key={`${assignmentId}:${taskId || ""}:${initialStep}`} assignment={currentAssignment} versions={versions} initialTaskId={taskId} initialStep={initialStep} onDirty={changed} onChanged={reload} onRoute={routeDetail} /></>
+          <AssignmentDetail key={`${assignmentId}:${taskId || ""}:${batchId || ""}:${initialStep}`} assignment={currentAssignment} versions={versions} initialTaskId={taskId} initialBatchId={batchId} initialStep={initialStep} onDirty={changed} onChanged={reload} onRoute={routeDetail} /></>
           : <section className="v2-card"><h1>找不到这项作业任务</h1><p>历史记录仍保留，请返回列表选择任务，或从历史兼容入口打开旧版任务。</p><button onClick={() => navigate("assignments")}>返回作业任务列表</button></section>
         : <>
           <div className="v2-page-heading"><div><h1>作业任务</h1><p>选择老师布置的一次作业，在任务内完成学生提交、复核确认和结果查看。</p></div><button className="v2-primary" disabled={busy} onClick={() => { if (creating && !canLeave()) return; formDirty.current = false; setCreating(!creating); setForm({ ...emptyForm, course_id: courseId }); }}>新建作业任务</button></div>

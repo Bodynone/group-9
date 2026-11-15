@@ -47,7 +47,15 @@ class DynamicRunner:
                 if self.service.task(identifier)["status"] != "queued":
                     return
                 self.service.change(identifier, {"status": "running"}, "running")
-                await asyncio.wait_for(self.loop(identifier), self.settings.task_timeout)
+                clock = asyncio.get_running_loop().time
+                deadline = clock() + self.settings.task_timeout
+                draft, used_calls = await asyncio.wait_for(self.loop(identifier), self.settings.task_timeout)
+                if self.service.learning:
+                    draft = await self.service.learning.audit(self.service.task(identifier), draft, self.provider,
+                                                              self.settings, used_calls, deadline=deadline)
+                review = {"total": draft["total"], "dimensions": [
+                    {k: d[k] for k in ("dimension_id", "level_id", "score", "reason")} | {"reviewed": False} for d in draft["dimensions"]]}
+                self.service.change(identifier, {"status": "pending_review", "draft": draft, "review": review, "error": None}, "pending_review")
         except asyncio.CancelledError:
             self.fail(identifier, "interrupted_by_restart", "执行中断，输入和快照已保留")
             raise
@@ -156,12 +164,7 @@ class DynamicRunner:
                 self.service.change(identifier, {"validation_count": validations}, "tool_result", name, {"arguments": arguments, "result": outcome})
                 if name == "validate_draft":
                     if outcome.get("valid"):
-                        draft = AgentRunner._apply_guardrail(outcome["draft"], risk)
-                        if learning:
-                            draft = await learning.audit(self.service.task(identifier), draft, self.provider, self.settings, index + 1)
-                        review = {"total": draft["total"], "dimensions": [{k: d[k] for k in ("dimension_id", "level_id", "score", "reason")} | {"reviewed": False} for d in draft["dimensions"]]}
-                        self.service.change(identifier, {"status": "pending_review", "draft": draft, "review": review, "error": None}, "pending_review")
-                        return
+                        return AgentRunner._apply_guardrail(outcome["draft"], risk), index + 1
                     if validations >= 3:
                         raise ModelError("validation_failed", "三次校验未通过，请人工核查")
                     for error in outcome.get("errors", []):
