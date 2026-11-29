@@ -5,11 +5,13 @@ from fastapi.responses import JSONResponse, Response
 import base64
 from pathlib import PurePath
 from typing import Literal
+from urllib.parse import quote
 from pydantic import Field, StrictBool, StrictInt
 
 from .evaluation import Evaluations
 from .assignment_gradebook import AssignmentGradebook
-from .schemas_v2 import BatchCreate, ReviewProgress, StrictModel, TaskCreate, Versions, V2Error, canonical
+from .assignment_retention import purge_assignment
+from .schemas_v2 import BatchCreate, ReviewDimension, ReviewProgress, Revision, StrictModel, TaskCreate, Versions, V2Error, canonical
 
 
 class DocumentUpload(StrictModel):
@@ -81,6 +83,44 @@ class SubmissionRoster(StrictModel):
     text: str = Field(max_length=100000)
 
 
+class AssignmentCopy(StrictModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    course_id: str | None = None
+    rubric_version_id: str | None = None
+    expected_revision: StrictInt | None = Field(default=None, ge=1)
+
+
+class CourseUpdate(Revision):
+    name: str = Field(min_length=1, max_length=200)
+    archived: StrictBool
+
+
+class AssignmentRetention(StrictModel):
+    mode: Literal["redact", "delete"]
+    confirm_title: str = Field(min_length=1, max_length=200)
+    confirmed_export: StrictBool
+
+
+class SubmissionLabel(StrictModel):
+    submission_label: str = Field(min_length=1, max_length=200)
+    reason: str = Field(default="", max_length=1000)
+    expected_gradebook_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class SubmissionDisposition(StrictModel):
+    reason: str = Field(min_length=1, max_length=1000)
+    version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class GradeCorrection(StrictModel):
+    expected_record_id: str = Field(min_length=1, max_length=100)
+    input_version: str
+    rubric_hash: str
+    context_hash: str
+    correction_reason: str = Field(min_length=1, max_length=1000)
+    dimensions: list[ReviewDimension] = Field(min_length=1, max_length=12)
+
+
 def install(app, learning, runner, provider):
     router = APIRouter(prefix="/api/v3")
     evaluations = Evaluations(learning)
@@ -91,10 +131,55 @@ def install(app, learning, runner, provider):
         if not app.state.settings.api_key:
             raise V2Error("MODEL_NOT_CONFIGURED", "模型尚未配置", 503)
 
+    @router.post("/assignments/{identifier}/copy", status_code=201)
+    def copy_assignment(identifier: str, body: AssignmentCopy):
+        return learning.service.copy_assignment(identifier, body.model_dump())
+
+    @router.patch("/courses/{identifier}")
+    def update_course(identifier: str, body: CourseUpdate):
+        return learning.service.update_course(identifier, body.model_dump())
+
+    @router.post("/assignments/{identifier}/close")
+    def close_assignment(identifier: str, body: Revision):
+        return learning.service.close_assignment(identifier, body.expected_revision, True)
+
+    @router.post("/assignments/{identifier}/reopen")
+    def reopen_assignment(identifier: str, body: Revision):
+        return learning.service.close_assignment(identifier, body.expected_revision, False)
+
+    @router.post("/assignments/{identifier}/purge")
+    def retain_assignment(identifier: str, body: AssignmentRetention):
+        return purge_assignment(learning.service, identifier, body.model_dump())
+
     @router.get("/assignments/{identifier}/gradebook")
-    def list_gradebook(identifier: str, status: Literal["all", "ready", "pending", "conflict"] = "all",
+    def list_gradebook(identifier: str, status: Literal["all", "ready", "pending", "conflict", "voided"] = "all",
                        limit: int = Query(30, ge=1, le=100), offset: int = Query(0, ge=0), q: str = Query("", max_length=200)):
         return gradebook.list(identifier, status, limit, offset, q)
+
+    @router.patch("/tasks/{identifier}/submission-label")
+    def submission_label(identifier: str, body: SubmissionLabel):
+        return gradebook.relabel(identifier, body.model_dump())
+
+    @router.post("/assignments/{identifier}/gradebook/{root_id}/void")
+    def void_submission(identifier: str, root_id: str, body: SubmissionDisposition):
+        return gradebook.disposition(identifier, root_id, body.model_dump(), True)
+
+    @router.post("/assignments/{identifier}/gradebook/{root_id}/restore")
+    def restore_submission(identifier: str, root_id: str, body: SubmissionDisposition):
+        return gradebook.disposition(identifier, root_id, body.model_dump(), False)
+
+    @router.get("/tasks/{identifier}/correction")
+    def correction_context(identifier: str):
+        return JSONResponse(gradebook.correction_context(identifier), headers={"Cache-Control": "no-store"})
+
+    @router.post("/tasks/{identifier}/correction")
+    def correct_grade(identifier: str, body: GradeCorrection):
+        return gradebook.correct(identifier, body.model_dump())
+
+    @router.get("/records/{identifier}/export")
+    def export_record(identifier: str):
+        return Response(gradebook.record(identifier), media_type="application/json", headers={
+            "Content-Disposition": f'attachment; filename="grading-{identifier}.json"', "Cache-Control": "no-store"})
 
     @router.post("/assignments/{identifier}/gradebook/{root_id}/selection", status_code=201)
     def select_gradebook(identifier: str, root_id: str, body: GradebookSelection):
@@ -113,7 +198,7 @@ def install(app, learning, runner, provider):
         if not download:
             return JSONResponse(result, headers={"Cache-Control": "no-store"})
         return Response(result["text"].encode("utf-8-sig"), media_type="text/plain; charset=utf-8", headers={
-            "Content-Disposition": f'attachment; filename="{result["filename"]}"', "Cache-Control": "no-store"})
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(result['filename'], safe='')}", "Cache-Control": "no-store"})
 
     @router.get("/assignments/{identifier}/gradebook/feedback-zip")
     def assignment_feedback_package(identifier: str, version: str = Query(pattern=r"^[0-9a-f]{64}$")):
@@ -192,6 +277,16 @@ def install(app, learning, runner, provider):
     @router.post("/batches/{identifier}/manual-failures")
     def take_over_batch_failures(identifier: str):
         return learning.service.manual_batch_failures(identifier)
+
+    @router.post("/batches/{identifier}/retry-failures", status_code=202)
+    async def retry_batch_failures(identifier: str, response: Response, idempotency_key: str | None = Header(default=None)):
+        ensure_model()
+        result = learning.service.retry_batch_failures(identifier, idempotency_key)
+        for task_id in result["task_ids"]:
+            runner.schedule(task_id)
+        if not result["task_ids"]:
+            response.status_code = 200
+        return result
 
     @router.patch("/tasks/{identifier}/review-progress")
     def save_review_progress(identifier: str, body: ReviewProgress):

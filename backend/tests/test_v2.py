@@ -277,7 +277,7 @@ def test_provider_global_request_budget_and_backoff_release(settings, monkeypatc
     async def run():
         return await asyncio.gather(*(provider.complete([], []) for _ in range(9)))
     responses = asyncio.run(run())
-    assert peak <= 3 and len(responses) == 9 and delays == [6, 6] and count == 11
+    assert peak <= 3 and len(responses) == 9 and len(delays) == 2 and all(6 <= delay <= 7 for delay in delays) and count == 11
 
 
 def test_v2_http_validation_routes_and_scheduling(settings, store):

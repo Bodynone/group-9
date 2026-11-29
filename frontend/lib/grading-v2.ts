@@ -9,10 +9,11 @@ export type RubricVersion = {
   archived?: boolean; rubric_archived?: boolean; rubric_revision?: number;
   total_score: string; field_errors: { field: string; message: string }[];
 };
-export type Course = { id: string; name: string };
+export type Course = { id: string; name: string; revision?: number; archived?: boolean };
 export type Assignment = {
   id: string; course_id: string; title: string; instructions: string; reference_text: string;
   rubric_version_id: string; state: "draft" | "published"; revision: number;
+  closed_at?: string | null; retained_at?: string; retention_mode?: "redact" | "delete";
 };
 export type Review = { dimension_id: string; level_id: string | null; score: string | null; reason: string; reviewed: boolean };
 export type Evidence = { quote: string; start: number; end: number; paragraph: number };
@@ -23,6 +24,7 @@ export type TaskV2 = {
   rubric_version_id: string; rubric_snapshot: Definition; assignment_snapshot: { id?: string; course_id?: string; title: string; instructions: string; reference_text: string };
   review_revision: number; source: string; grading_mode?: "manual"; model_calls: number; repair_rounds: number;
   security_detail?: string; error: null | { code: string; message: string };
+  submission_voided?: boolean; retained_at?: string;
   draft: null | { total: string; dimensions: (Review & { evidence: Evidence[]; needs_review: boolean; review_note: string })[] };
   review: null | { total: string | null; dimensions: Review[] };
 };
@@ -30,12 +32,13 @@ export type SubmissionSummary = {
   id: string; assignment_id: string; submission_label: string; status: TaskV2["status"];
   total: string | null; created_at: string; rubric_version_id: string;
   replaced_by: string | null; parent_task_id: string | null; record_id: string | null;
+  voided?: boolean; retained_at?: string;
 };
 export type BatchV2 = {
   id: string; name: string; status: string; assignment_id: string; total_count: number; finished_count: number;
   confirmed_count: number; failed_count: number;
   pending_review_count: number; grading_mode?: "manual";
-  items: { task_id: string; submission_label: string; filename: string; status: string; total: string | null; source?: string }[];
+  items: { task_id: string; submission_label: string; filename: string; status: string; total: string | null; source?: string; voided?: boolean; error?: TaskV2["error"] }[];
 };
 export type AnalyticsV2 = {
   basis: string; provisional: boolean; submitted: number; analyzed: number; confirmed: number; excluded: number;

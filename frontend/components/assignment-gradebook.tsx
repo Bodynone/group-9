@@ -4,23 +4,26 @@ import { useEffect, useRef, useState } from "react";
 import { downloadV3, v3 } from "@/lib/learning";
 import { SubmissionTracker } from "./submission-tracker";
 
-type State = "ready" | "pending" | "conflict";
+type State = "ready" | "pending" | "conflict" | "voided";
 type Head = { task_id: string; revision: number; status: string; created_at: string };
 type Confirmed = Head & { record_id: string; total: string; confirmed_at: string };
 type Row = {
   root_id: string; submission_label: string; source: "single" | "batch"; batch_name: string | null;
   state: State; selected: Confirmed | null; candidates: Confirmed[]; heads: Head[];
   selection_version: string; choice: { reason: string; chosen_at: string } | null;
+  voided_at?: string; void_reason?: string;
 };
-type Gradebook = { items: Row[]; total: number; filtered_total: number; counts: Record<State, number>; version: string;
+type Gradebook = { items: Row[]; total: number; filtered_total: number; counts: Record<Exclude<State, "voided">, number>; version: string; voided_total?: number;
   statistics: { count: number; average: string | null; minimum: string | null; maximum: string | null; bands: { label: string; count: number }[] };
 };
 type Feedback = { filename: string; text: string };
-const statusText: Record<State, string> = { ready: "已确定", pending: "待确认", conflict: "待选版本" };
+const statusText: Record<State, string> = { ready: "已确定", pending: "待确认", conflict: "待选版本", voided: "已作废" };
 const taskText: Record<string, string> = { queued: "排队中", running: "处理中", pending_review: "待复核", failed: "失败", confirmed: "已确认" };
 const pageSize = 30;
 
-export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: string; onOpen: (id: string) => Promise<void> }) {
+export function AssignmentGradebook({ assignmentId, retained, onOpen, onUpdated }: {
+  assignmentId: string; retained: boolean; onOpen: (id: string) => Promise<void>; onUpdated: () => Promise<void>;
+}) {
   const [open, setOpen] = useState(false);
   const [filter, setFilter] = useState<State | "all">("all");
   const [offset, setOffset] = useState(0);
@@ -70,14 +73,14 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
       <div className="v2-actions">
         <button type="button" disabled={pending} onClick={() => { setError(""); setNotice(""); setReload(n => n + 1); }}>刷新总账</button>
         <button type="button" className="v2-primary" disabled={pending || !data?.counts.ready} onClick={() => data && void act(() => download("export-csv", data.version, `assignment-gradebook-${assignmentId}.csv`))}>下载本作业成绩 CSV</button>
-        <button type="button" disabled={pending || !data?.counts.ready} onClick={() => data && void act(() => download("feedback-zip", data.version, `assignment-feedback-${assignmentId}.zip`))}>下载作业反馈 ZIP</button>
+        {!retained && <button type="button" disabled={pending || !data?.counts.ready} onClick={() => data && void act(() => download("feedback-zip", data.version, `assignment-feedback-${assignmentId}.zip`))}>下载作业反馈 ZIP</button>}
       </div>
       {error && <p role="alert" className="v2-error">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      <SubmissionTracker key={assignmentId} assignmentId={assignmentId} enabled={open} refreshKey={reload} onLocate={root => {
+      {!retained && <SubmissionTracker key={assignmentId} assignmentId={assignmentId} enabled={open} refreshKey={reload} onLocate={root => {
         setError(""); setFilter("all"); setOffset(0); setSearchInput(root); setSearch(root);
         searchField.current?.focus();
-      }} />
+      }} />}
       <form className="v2-inline" onSubmit={e => { e.preventDefault(); setError(""); setOffset(0); setSearch(searchInput.trim()); }}>
         <label>搜索匿名号、批次或提交编号<input ref={searchField} type="search" value={searchInput} onChange={e => setSearchInput(e.target.value)} maxLength={200} /></label>
         <button type="submit" disabled={pending}>查找提交</button>
@@ -90,28 +93,56 @@ export function AssignmentGradebook({ assignmentId, onOpen }: { assignmentId: st
         </details>
         <label>总账状态筛选<select value={filter} disabled={pending} onChange={e => { setError(""); setFilter(e.target.value as typeof filter); setOffset(0); }}>
           <option value="all">全部</option><option value="ready">已确定</option><option value="pending">待确认</option><option value="conflict">待选版本</option>
+          <option value="voided">已作废（{data.voided_total ?? 0}）</option>
         </select></label>
         {!data.items.length ? <p>当前范围内没有提交。</p> : <div className="v2-table-wrap"><table>
           <thead><tr><th scope="col">匿名号 / 来源</th><th scope="col">成绩状态</th><th scope="col">采用结果</th><th scope="col">查看与处理</th></tr></thead>
           <tbody>{data.items.map(row => <tr key={row.root_id}>
             <td>{row.submission_label}<br /><small>{row.source === "batch" ? row.batch_name || "批次" : "单份"} · 编号 {row.root_id.slice(0, 8)}</small></td>
-            <td>{statusText[row.state]}{row.selected && row.heads.some(h => h.status !== "confirmed") && <p>另有未确认或失败稿</p>}</td>
+            <td>{statusText[row.state]}{row.void_reason && <p>{row.void_reason}</p>}{row.selected && row.heads.some(h => h.status !== "confirmed") && <p>另有未确认或失败稿</p>}</td>
             <td>{row.selected ? `第 ${row.selected.revision} 稿 · ${row.selected.total} 分` : "—"}
               {row.choice && <p>人工选择：{row.choice.reason} <time dateTime={row.choice.chosen_at}>{new Date(row.choice.chosen_at).toLocaleString("zh-CN", { hour12: false })}</time></p>}
             </td>
             <td>{row.selected && <div className="v2-actions"><button type="button" disabled={pending} onClick={() => void onOpen(row.selected!.task_id)}>打开采用稿</button>
-              <button type="button" disabled={pending} onClick={e => {
+              {!retained && <button type="button" disabled={pending} onClick={e => {
                 previewTrigger.current = e.currentTarget;
                 void act(async () => {
                   setFeedback(null);
                   const result = await v3<Feedback>(`${path}/${row.root_id}/feedback?version=${encodeURIComponent(data.version)}`);
                   setFeedback({ result, root: row.root_id, version: data.version, requestKey });
                 });
-              }}>预览反馈</button></div>}
+              }}>预览反馈</button>}</div>}
+              {!retained && <details><summary>管理原提交</summary>
+                <form onSubmit={event => {
+                  event.preventDefault();
+                  const fields = new FormData(event.currentTarget);
+                  const action = String((event.nativeEvent as SubmitEvent).submitter?.getAttribute("value") ?? "relabel");
+                  const reason = String(fields.get("reason") ?? "").trim();
+                  const label = String(fields.get("label") ?? "").trim();
+                  if (action !== "relabel" && !reason) { setError("请填写处理原因。"); return; }
+                  if (action === "relabel" && !label) { setError("请填写新的提交标识。"); return; }
+                  if (action === "void" && !window.confirm("将这条原提交及其所有稿次从核对与统计中排除？")) return;
+                  void act(async () => {
+                    if (action === "relabel") {
+                      await v3(`tasks/${row.root_id}/submission-label`, "PATCH", { submission_label: label, reason, expected_gradebook_version: data.version });
+                    } else {
+                      await v3(`${path}/${row.root_id}/${action}`, "POST", { reason, version: data.version });
+                    }
+                    setReload(value => value + 1);
+                    setNotice(action === "relabel" ? "已更新提交标识。" : action === "void" ? "原提交已作废。" : "原提交已恢复。");
+                    await onUpdated();
+                  });
+                }}>
+                  <label>提交标识<input name="label" defaultValue={row.submission_label} maxLength={200} /></label>
+                  <label>处理原因<textarea name="reason" rows={2} maxLength={1000} /></label>
+                  <div className="v2-actions"><button type="submit" disabled={pending} value="relabel">保存提交标识</button>
+                    <button type="submit" disabled={pending} value={row.state === "voided" ? "restore" : "void"}>{row.state === "voided" ? "恢复原提交" : "作废原提交"}</button></div>
+                </form>
+              </details>}
               <details><summary>查看当前稿件{row.candidates.length > 1 ? "并选择成绩" : ""}</summary>
                 {row.heads.filter(head => head.status !== "confirmed").map(head => <p key={head.task_id}>第 {head.revision} 稿 · {taskText[head.status]} · {head.task_id.slice(0, 8)} <button type="button" disabled={pending} onClick={() => void onOpen(head.task_id)}>打开复核</button></p>)}
                 {row.candidates.map(candidate => <p key={candidate.record_id}>第 {candidate.revision} 稿 · 已确认 {candidate.total} 分 · {candidate.task_id.slice(0, 8)} <button type="button" disabled={pending} onClick={() => void onOpen(candidate.task_id)}>查看确认记录</button></p>)}
-                {row.candidates.length > 1 && <form key={row.selection_version} onSubmit={event => {
+                {row.candidates.length > 1 && row.state !== "voided" && !retained && <form key={row.selection_version} onSubmit={event => {
                   event.preventDefault();
                   const fields = new FormData(event.currentTarget);
                   const reason = String(fields.get("reason") || "").trim();

@@ -292,6 +292,9 @@ class LearningService:
     def revise(self, identifier, text, key, *, manual=False):
         def create():
             task = self.service.task(identifier)
+            self.service._active_submission(task)
+            if task.get("assignment_id") and self.service.get("assignments", task["assignment_id"]).get("closed_at"):
+                raise V2Error("ASSIGNMENT_CLOSED", "作业已关闭，请重新开放后再接收修改稿")
             if task["status"] not in ("pending_review", "confirmed") or task.get("replaced_by"):
                 raise V2Error("STATE_CONFLICT", "请选择待复核或已确认的当前提交")
             if text == task["text"]:

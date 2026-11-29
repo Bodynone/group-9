@@ -31,6 +31,8 @@ def preset(legacy=False):
 
 class RubricService:
     def __init__(self, store: Store):
+        from .migration import migrate_vnext
+        migrate_vnext(store)
         self.store = store
         self.db = store._connection
         self.learning = None
@@ -75,6 +77,8 @@ class RubricService:
         with self.store._snapshot():
             items = [json.loads(row[0]) for row in self.db.execute(f"SELECT body FROM {table} ORDER BY rowid DESC")]
             items = [item for item in items if all(value is None or item.get(key) == value for key, value in filters.items())]
+            if table == "courses" and not include_archived:
+                items = [item for item in items if not item.get("archived")]
             if table == "rubrics":
                 versions = [json.loads(row[0]) for row in self.db.execute("SELECT body FROM rubric_versions")]
                 for item in items:
@@ -124,6 +128,16 @@ class RubricService:
         self.nonblank(name)
         with self.store.transaction():
             return self.put("courses", {"id": str(uuid4()), "name": name, "created_at": now()})
+
+    def update_course(self, identifier, body):
+        with self.store.transaction():
+            course = self.get("courses", identifier)
+            revision = course.get("revision", 1)
+            if revision != body["expected_revision"]:
+                raise V2Error("REVISION_CONFLICT", "课程已更新，请刷新")
+            self.nonblank(body["name"])
+            course.update(name=body["name"].strip(), archived=body["archived"], revision=revision + 1)
+            return self.put("courses", course)
 
     def new_rubric(self, title, source_version_id=None):
         self.nonblank(title)
@@ -204,9 +218,14 @@ class RubricService:
                 obj.update({key: value for key, value in body.items() if key != "expected_revision"})
                 obj["revision"] += 1
             else:
-                self.get("courses", body["course_id"])
-                obj = {**body, "id": str(uuid4()), "state": "draft", "revision": 1, "context_hash": None, "created_at": now()}
+                return self._new_assignment(body)
             return self.put("assignments", obj)
+
+    def _new_assignment(self, body):
+        if self.get("courses", body["course_id"]).get("archived"):
+            raise V2Error("COURSE_ARCHIVED", "请选择一门未归档的课程")
+        return self.put("assignments", {**body, "id": str(uuid4()), "state": "draft", "revision": 1,
+                                      "context_hash": None, "created_at": now()})
 
     def publish_assignment(self, identifier, expected):
         with self.store.transaction():
@@ -217,9 +236,50 @@ class RubricService:
                 raise V2Error("RUBRIC_NOT_PUBLISHED", "请先发布量表")
             if obj["state"] != "published":
                 self.require_active(version)
+                if self.get("courses", obj["course_id"]).get("archived"):
+                    raise V2Error("COURSE_ARCHIVED", "请先恢复课程，再发布作业")
             obj["state"] = "published"
             obj["context_hash"] = self.context(obj, version)["context_hash"]
             return self.put("assignments", obj)
+
+    def close_assignment(self, identifier, expected, closed):
+        with self.store.transaction():
+            assignment = self.get("assignments", identifier)
+            self.revision(assignment, expected, draft=False)
+            if assignment["state"] != "published":
+                raise V2Error("STATE_CONFLICT", "只有已发布的作业可关闭或重新开放")
+            if not closed and assignment.get("retained_at"):
+                raise V2Error("ASSIGNMENT_RETAINED", "已执行结课清理，请复制为新作业再收取")
+            if bool(assignment.get("closed_at")) != closed:
+                assignment.update(closed_at=now() if closed else None, revision=assignment["revision"] + 1)
+                self.put("assignments", assignment)
+            return assignment
+
+    def copy_assignment(self, identifier, body):
+        with self.store.transaction():
+            source = self.get("assignments", identifier)
+            if body.get("expected_revision") is not None:
+                self.revision(source, body["expected_revision"], draft=False)
+            draft = {field: source[field] for field in ("course_id", "title", "instructions", "reference_text", "rubric_version_id")}
+            draft["title"] = source["title"][:196] + "（副本）"
+            draft.update({key: value for key, value in body.items() if key in draft and value is not None})
+            self.nonblank(draft["title"])
+            version = self.get("rubric_versions", draft["rubric_version_id"])
+            self.require_active(version)
+            if version["state"] != "published":
+                raise V2Error("RUBRIC_NOT_PUBLISHED", "请为新作业选择已发布量表")
+            return self._new_assignment(draft)
+
+    def effective_record(self, identifier):
+        row = self.db.execute("SELECT body FROM grade_corrections WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (identifier,)).fetchone()
+        return json.loads(row[0]) if row else self.store.export_task(identifier)
+
+    def _effective_total(self, task):
+        if task["status"] == "confirmed":
+            row = self.db.execute("SELECT total FROM grade_corrections WHERE task_id=? ORDER BY rowid DESC LIMIT 1", (task["id"],)).fetchone()
+            if row:
+                return row[0]
+        return (task.get("review") or task.get("draft") or {}).get("total")
 
     @staticmethod
     def context(assignment, version):
@@ -250,8 +310,13 @@ class RubricService:
                                              "dimension_id": d["id"], "level_id": f"level_{d['level']}" if d.get("level") is not None else None,
                                              "score": money(d["score"]) if d.get("score") is not None else None} for d in grade["dimensions"]]
                     grade["total"] = money(grade["total"]) if grade.get("total") is not None else None
-            return {**task, **context, "submission_label": task.get("submission_label", "历史-" + identifier[:8]),
-                    "review_revision": task.get("review_revision", 0)}
+            result = {**task, **context, "submission_label": task.get("submission_label", "历史-" + identifier[:8]),
+                      "review_revision": task.get("review_revision", 0)}
+            if context.get("assignment_id"):
+                root = self.original_submission(task)
+                result.update(submission_label=root.get("submission_label", result["submission_label"]),
+                              submission_voided=bool(root.get("voided_at")))
+            return result
 
     def submissions(self, assignment_id=None, limit=20, offset=0):
         """Read-only task index; grading JSON and historical exports stay untouched."""
@@ -265,11 +330,12 @@ class RubricService:
                 owner = context.get("assignment_id")
                 if owner is None or (assignment_id is not None and owner != assignment_id):
                     continue
-                grade = task.get("review") or task.get("draft") or {}
-                items.append({"id": task["id"], "assignment_id": owner, "submission_label": task.get("submission_label", task["id"][:8]),
-                              "status": task["status"], "total": grade.get("total"), "created_at": task["created_at"],
+                root = self.original_submission(task)
+                items.append({"id": task["id"], "assignment_id": owner, "submission_label": root.get("submission_label", task["id"][:8]),
+                              "status": task["status"], "total": self._effective_total(task), "created_at": task["created_at"],
                               "rubric_version_id": context["rubric_version_id"], "replaced_by": task.get("replaced_by"),
-                              "parent_task_id": task.get("parent_id"), "record_id": task.get("record_id")})
+                              "parent_task_id": task.get("parent_id"), "record_id": task.get("record_id"),
+                              "voided": bool(root.get("voided_at")), "retained_at": task.get("retained_at")})
             return {"total": len(items), "items": items[offset:offset + limit]}
 
     def _create_task(self, file, context, parent_id=None):
@@ -301,6 +367,8 @@ class RubricService:
             assignment = self.get("assignments", body["assignment_id"])
             if assignment["state"] != "published":
                 raise V2Error("ASSIGNMENT_NOT_PUBLISHED", "请先发布作业")
+            if assignment.get("closed_at"):
+                raise V2Error("ASSIGNMENT_CLOSED", "作业已关闭，请重新开放后再接收新提交")
             context = self.context(assignment, self.get("rubric_versions", assignment["rubric_version_id"]))
             if self.learning and not manual:
                 snapshot = self.learning.freeze(assignment)
@@ -312,8 +380,8 @@ class RubricService:
                     self._start_manual(task, context, direct=True)
                 return task["id"]
             self.nonblank(body["name"])
-            if sum(len(file["text"].encode("utf-8")) for file in body["files"]) > 2000000:
-                raise V2Error("INPUT_LIMIT_EXCEEDED", "每批正文最多2000000字节", 413)
+            if sum(len(file["text"].encode("utf-8")) for file in body["files"]) > 5000000:
+                raise V2Error("INPUT_LIMIT_EXCEEDED", "每批正文最多5000000字节", 413)
             obj = self.put("v2_batches", {"id": str(uuid4()), "assignment_id": assignment["id"], "name": body["name"],
                                        "rubric_version_id": context["rubric_version_id"], "context_hash": context["context_hash"], "created_at": now(),
                                        **({"grading_mode": "manual"} if manual else {})})
@@ -331,7 +399,26 @@ class RubricService:
         identifier = self._request(scope, key, body, create)
         return self.batch(identifier) if batch else self.task(identifier)
 
+    def original_submission(self, task):
+        identifier = task["id"]
+        visited = set()
+        while identifier not in visited:
+            visited.add(identifier)
+            original = self.store._get(identifier)
+            link = self.learning.optional("learning_revisions", identifier) if self.learning else None
+            identifier = original.get("parent_id") or (link and link["previous_task_id"])
+            if not identifier:
+                return original
+        raise V2Error("GRADEBOOK_HISTORY_INCONSISTENT", "提交关系不完整")
+
+    def _active_submission(self, task):
+        if task.get("retained_at"):
+            raise V2Error("ASSIGNMENT_RETAINED", "该作业已执行结课清理")
+        if task.get("assignment_id") and self.original_submission(task).get("voided_at"):
+            raise V2Error("SUBMISSION_VOIDED", "原提交已作废，请恢复后再操作")
+
     def _writable(self, task):
+        self._active_submission(task)
         if task["status"] == "confirmed":
             raise V2Error("STATE_CONFLICT", "已确认任务不可修改")
         if self.db.execute("SELECT 1 FROM v2_batch_items WHERE current_task_id=?", (task["id"],)).fetchone():
@@ -450,7 +537,7 @@ class RubricService:
             batch = self.batch(identifier)
             converted = []
             for item in batch["items"]:
-                if item["status"] == "failed":
+                if item["status"] == "failed" and not item.get("voided"):
                     task = self.task(item["task_id"])
                     self._writable(task)
                     self._take_over(task)
@@ -460,26 +547,51 @@ class RubricService:
     def retry(self, identifier, key):
         def create():
             task = self.task(identifier)
-            self._writable(task)
-            if task["status"] != "failed":
-                raise V2Error("STATE_CONFLICT", "仅失败任务可以重试")
-            context = {k: task[k] for k in ("assignment_id", "rubric_version_id", "rubric_hash", "context_hash", "rubric_snapshot", "assignment_snapshot")}
-            if task.get("learning_snapshot"):
-                context["learning_snapshot"] = task["learning_snapshot"]
-            new = self._create_task(task, context, identifier)
-            if self.learning:
-                link = self.learning.optional("learning_revisions", identifier)
-                if link:
-                    self.put("learning_revisions", {**link, "id": new["id"]})
-            if "filename" in task:
-                new["filename"] = task["filename"]
-                self.store._save(new)
-            self.db.execute("UPDATE v2_batch_items SET current_task_id=? WHERE current_task_id=?", (new["id"], identifier))
-            original = self.store._get(identifier)
-            original["replaced_by"] = new["id"]
-            self.store._save(original)
-            return new["id"]
+            return self._retry_failed(task)
         return self.task(self._request("retry:" + identifier, key, {"task_id": identifier}, create))
+
+    def _retry_failed(self, task):
+        self._writable(task)
+        if task["status"] != "failed":
+            raise V2Error("STATE_CONFLICT", "仅失败任务可以重试")
+        identifier = task["id"]
+        context = {key: task[key] for key in ("assignment_id", "rubric_version_id", "rubric_hash", "context_hash", "rubric_snapshot", "assignment_snapshot")}
+        if task.get("learning_snapshot"):
+            context["learning_snapshot"] = task["learning_snapshot"]
+        new = self._create_task(task, context, identifier)
+        if self.learning:
+            link = self.learning.optional("learning_revisions", identifier)
+            if link:
+                self.put("learning_revisions", {**link, "id": new["id"]})
+        if "filename" in task:
+            new["filename"] = task["filename"]
+            self.store._save(new)
+        self.db.execute("UPDATE v2_batch_items SET current_task_id=? WHERE current_task_id=?", (new["id"], identifier))
+        original = self.store._get(identifier)
+        original["replaced_by"] = new["id"]
+        self.store._save(original)
+        return new["id"]
+
+    def retry_batch_failures(self, identifier, key):
+        def create():
+            batch = self.batch(identifier)
+            return canonical([self._retry_failed(self.task(item["task_id"])) for item in batch["items"]
+                              if item["status"] == "failed" and not item.get("voided")])
+        task_ids = json.loads(self._request("batch-retry:" + identifier, key, {"batch_id": identifier}, create))
+        return {"batch": self.batch(identifier), "task_ids": task_ids}
+
+    @staticmethod
+    def batch_error(task):
+        if task["status"] != "failed" or not task.get("error"):
+            return None
+        code = task["error"]["code"]
+        notes = {"model_http_400": "模型服务拒绝请求，请检查模型实例和配置，或转人工。",
+                 "model_http_429": "模型配额暂时受限，稍后重试或转人工。",
+                 "model_http_401": "模型鉴权失败，请检查服务凭据，或转人工。",
+                 "model_http_403": "模型服务拒绝请求，请检查权限与额度，或转人工。",
+                 "task_timeout": "批改超过用时预算，请重试或转人工。",
+                 "interrupted_by_restart": "服务已重启，请显式重试或转人工。"}
+        return {"code": code, "message": notes.get(code, "本份未完成批改，可打开记录处理或转人工。")}
 
     def batch(self, identifier):
         with self.store._snapshot():
@@ -491,10 +603,12 @@ class RubricService:
             active = counts["queued_count"] + counts["running_count"]
             status = ("queued" if counts["queued_count"] == len(tasks) else "running") if active else (
                 "failed" if counts["failed_count"] == len(tasks) else "partial_failed" if counts["failed_count"] else "completed")
+            roots = [self.original_submission(task) for task in tasks]
             return {**obj, "status": status, "total_count": len(tasks), "finished_count": len(tasks) - active, **counts,
-                    "items": [{"task_id": t["id"], "submission_label": t["submission_label"], "filename": t.get("filename", ""),
-                               "status": t["status"], "total": (t.get("review") or t.get("draft") or {}).get("total"),
-                               "source": t.get("source")} for t in tasks]}
+                    "items": [{"task_id": t["id"], "submission_label": root.get("submission_label", t["submission_label"]), "filename": t.get("filename", ""),
+                               "status": t["status"], "total": self._effective_total(t),
+                               "source": t.get("source"), "error": self.batch_error(t), "voided": bool(root.get("voided_at"))}
+                              for t, root in zip(tasks, roots)]}
 
     def analytics(self, identifier, basis="confirmed"):
         with self.store._snapshot():
@@ -502,17 +616,19 @@ class RubricService:
             version = self.get("rubric_versions", batch["rubric_version_id"])
             rows = []
             for item in batch["items"]:
+                if item.get("voided"):
+                    continue
                 task = self.task(item["task_id"])
                 if task["rubric_version_id"] != batch["rubric_version_id"] or task["context_hash"] != batch["context_hash"]:
                     raise V2Error("MIXED_RUBRIC_VERSIONS", "批次快照不一致，禁止混合统计")
                 if task["status"] == "confirmed":
-                    grade, source = self.store.export_task(task["id"])["task"]["review"], "record"
+                    grade, source = self.effective_record(task["id"])["task"]["review"], "record"
                 elif basis == "working" and task["status"] == "pending_review":
                     grade, source = task.get("review") or task.get("draft"), "review" if task.get("review") else "draft"
                 else:
                     continue
                 if grade is not None and grade["total"] is not None:
-                    rows.append({"task_id": task["id"], "submission_label": task["submission_label"], "source": source, **grade})
+                    rows.append({"task_id": task["id"], "submission_label": item["submission_label"], "source": source, **grade})
             scores = [Decimal(row["total"]) for row in rows]
             dimensions = []
             for dimension in version["definition"]["dimensions"]:
@@ -545,7 +661,7 @@ class RubricService:
             writer = csv.writer(out)
             writer.writerow(["匿名提交号", "状态", "量表版本", *[Store._csv_text(d["name"]) for d in result["dimensions"]], "总分", "确认时间"])
             for row in result["rows"]:
-                record = self.store.export_task(row["task_id"])
+                record = self.effective_record(row["task_id"])
                 writer.writerow([Store._csv_text(row["submission_label"]), "已确认", batch["rubric_version_id"],
                                  *[d["score"] for d in row["dimensions"]], row["total"], record["confirmed_at"]])
             return out.getvalue(), len(result["rows"]), result["excluded"]

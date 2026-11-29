@@ -1,0 +1,251 @@
+{
+  "mode": "real_model_public_synthetic",
+  "started_at": "2026-11-29T22:54:52.902832+08:00",
+  "model": "deepseek-v4-flash",
+  "min_request_interval_seconds": 2.0,
+  "human_verified": false,
+  "retrieval_enabled": false,
+  "audit_enabled": false,
+  "batches": [
+    {
+      "subject": "software",
+      "planned": 10,
+      "statuses": {
+        "failed": 10
+      },
+      "wall_seconds": 19.37,
+      "rows": [
+        {
+          "sample": "software-01.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 2.4,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-02.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 2.41,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-03.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 3.72,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-04.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 4.86,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-05.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.1,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-06.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.02,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-07.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.03,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-08.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 5.96,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-09.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.01,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "software-10.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.07,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        }
+      ]
+    },
+    {
+      "subject": "database",
+      "planned": 10,
+      "statuses": {
+        "failed": 10
+      },
+      "wall_seconds": 20.17,
+      "rows": [
+        {
+          "sample": "database-01.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 2.11,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-02.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 3.46,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-03.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 4.82,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-04.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.03,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-05.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.01,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-06.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.02,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-07.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.13,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-08.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.03,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-09.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 6.0,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        },
+        {
+          "sample": "database-10.txt",
+          "status": "failed",
+          "error_code": "model_http_400",
+          "elapsed_seconds": 5.89,
+          "model_calls": 1,
+          "reported_429_responses": 0,
+          "prompt_tokens": 0,
+          "completion_tokens": 0,
+          "cost_cny": null
+        }
+      ]
+    }
+  ]
+}

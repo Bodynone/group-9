@@ -1,7 +1,10 @@
 """OpenAI-compatible transport; credentials and reasoning stay server-side."""
 
 import asyncio
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 import math
+import random
 import re
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
@@ -59,13 +62,28 @@ class ChatProvider:
             message = message.replace(self.settings.api_key, "[已隐藏]")
         return re.sub(r"(?i)bearer\s+\S+", "Bearer [已隐藏]", message)[:1000]
 
+    @staticmethod
+    def retry_after(value):
+        if value is None:
+            return 0
+        if value.isascii() and value.isdecimal():
+            return int(value)
+        try:
+            date = parsedate_to_datetime(value)
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=UTC)
+            return max(0, (date - datetime.now(UTC)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            return 0
+
     async def complete(self, messages: list[dict], tools: list[dict]) -> dict:
         if not self.settings.api_key or not self.settings.model or not self.settings.base_url:
             raise ModelError("model_not_configured", "模型尚未配置，请检查后端 OPENAI_API_KEY、OPENAI_BASE_URL 和 OPENAI_MODEL。")
         endpoint = self.settings.base_url.rstrip("/")
         if not endpoint.endswith("/chat/completions"):
             endpoint += "/chat/completions"
-        for attempt in range(5):
+        rate_limits = transient = 0
+        for attempt in range(1, 8):
             try:
                 async with self.semaphore, httpx.AsyncClient(timeout=self.settings.request_timeout) as client:
                     await self.pace()
@@ -75,8 +93,16 @@ class ChatProvider:
                         json={"model": self.settings.model, "messages": messages,
                               **({"tools": tools, "tool_choice": "auto"} if tools else {}), "stream": False, "max_tokens": self.settings.max_output_tokens},
                     )
-                if response.status_code == 429 and attempt < 4:
-                    await asyncio.sleep(6 * (attempt + 1))
+                status = response.status_code
+                if status == 429:
+                    rate_limits += 1
+                    if rate_limits <= 4:
+                        delay = max(6 * rate_limits, self.retry_after(response.headers.get("Retry-After")))
+                        await asyncio.sleep(min(delay, self.settings.task_timeout) + random.uniform(0, 1))
+                        continue
+                if status in (502, 503, 504) and transient < 2:
+                    transient += 1
+                    await asyncio.sleep(2 ** (transient - 1) + random.uniform(0, 1))
                     continue
                 if response.status_code >= 400:
                     message = "模型服务请求失败"
@@ -89,7 +115,7 @@ class ChatProvider:
                         pass
                     if response.status_code == 403 and "email verification" in message.lower():
                         message = "魔搭账号尚未完成邮箱验证，请在 https://modelscope.cn/my/settings/account 完成验证后重试。"
-                    transport = {"attempts": attempt + 1, "rate_limits": attempt + int(response.status_code == 429)} if attempt or response.status_code == 429 else None
+                    transport = {"attempts": attempt, "rate_limits": rate_limits} if attempt > 1 or rate_limits else None
                     raise ModelError(f"model_http_{response.status_code}", self.redact(message), transport)
                 body = response.json()
                 choice = body["choices"][0]
@@ -103,8 +129,8 @@ class ChatProvider:
                 usage = body.get("usage")
                 if isinstance(usage, dict):
                     message["usage"] = usage
-                if attempt:
-                    message["_transport"] = {"attempts": attempt + 1, "rate_limits": attempt}
+                if attempt > 1:
+                    message["_transport"] = {"attempts": attempt, "rate_limits": rate_limits}
                 return message
             except ModelError:
                 raise

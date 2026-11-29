@@ -134,7 +134,7 @@ def test_rate_limit_backoff_keeps_new_usage_audit(settings, monkeypatch):
     mock_transport(monkeypatch, handler)
     result = asyncio.run(ChatProvider(settings).complete([], []))
     assert len(attempts) == 3
-    assert delays == [6, 12]
+    assert len(delays) == 2 and all(base <= delay <= base + 1 for base, delay in zip((6, 12), delays))
     assert result["usage"]["total_tokens"] == 15
     assert result["_transport"] == {"attempts": 3, "rate_limits": 2}
 
@@ -155,7 +155,23 @@ def test_rate_limit_stops_and_redacts_after_five_attempts(settings, monkeypatch)
     with pytest.raises(ModelError) as captured:
         asyncio.run(ChatProvider(settings).complete([], []))
     assert len(attempts) == 5
-    assert delays == [6, 12, 18, 24]
+    assert len(delays) == 4 and all(base <= delay <= base + 1 for base, delay in zip((6, 12, 18, 24), delays))
     assert captured.value.code == "model_http_429"
     assert captured.value.transport == {"attempts": 5, "rate_limits": 5}
     assert settings.api_key not in captured.value.message
+
+
+def test_retry_after_and_transient_errors_track_actual_429_responses(settings, monkeypatch):
+    replies = iter([httpx.Response(429, headers={"Retry-After": "15"}), httpx.Response(503), httpx.Response(504),
+                    httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})])
+    pauses = []
+
+    async def sleep(delay):
+        pauses.append(delay)
+
+    monkeypatch.setattr("backend.provider.asyncio.sleep", sleep)
+    monkeypatch.setattr("backend.provider.random.uniform", lambda low, high: 0.5)
+    mock_transport(monkeypatch, lambda request: next(replies))
+    result = asyncio.run(ChatProvider(settings).complete([], []))
+    assert pauses == [15.5, 1.5, 2.5]
+    assert result["_transport"] == {"attempts": 4, "rate_limits": 1}

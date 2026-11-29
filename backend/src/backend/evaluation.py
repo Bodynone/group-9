@@ -39,6 +39,8 @@ class Evaluations:
             assignment = self.service.get("assignments", body["assignment_id"])
             if assignment["state"] != "published":
                 raise V2Error("ASSIGNMENT_NOT_PUBLISHED", "请先发布任务")
+            if assignment.get("retained_at"):
+                raise V2Error("ASSIGNMENT_RETAINED", "该作业已执行结课清理")
             snapshot = self.learning.freeze(assignment)
             # Always freeze the available library, even when this assignment has retrieval disabled.
             docs = self.learning.documents(assignment["course_id"])["items"]

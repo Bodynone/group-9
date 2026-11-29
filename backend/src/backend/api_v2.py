@@ -36,8 +36,8 @@ def install(app, service, runner):
         return service.course(body.name)
 
     @router.get("/courses")
-    def courses(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0)):
-        return service.list("courses", limit, offset)
+    def courses(limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), include_archived: bool = False):
+        return service.list("courses", limit, offset, include_archived=include_archived)
 
     @router.post("/rubrics", status_code=201)
     def rubric(body: RubricCreate):

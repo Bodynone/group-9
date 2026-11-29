@@ -153,7 +153,7 @@ class BatchFile(Submission):
 class BatchCreate(StrictModel):
     assignment_id: str
     name: str = Field(min_length=1, max_length=200)
-    files: list[BatchFile] = Field(min_length=1, max_length=40)
+    files: list[BatchFile] = Field(min_length=1, max_length=100)
 
 
 class Versions(StrictModel):
