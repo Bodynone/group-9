@@ -1,4 +1,4 @@
-import { TeacherWorkspace } from "@/components/teacher-workspace";
-import "./v2/workspace.css";
+import { GradingEntry } from '@/components/grading-entry';
+import './v2/workspace.css';
 
-export default function Home() { return <TeacherWorkspace />; }
+export default function Home() { return <GradingEntry />; }

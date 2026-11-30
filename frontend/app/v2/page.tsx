@@ -1,6 +1,4 @@
-import { TeacherWorkspace } from "@/components/teacher-workspace";
-import "./workspace.css";
+import { GradingEntry } from '@/components/grading-entry';
+import './workspace.css';
 
-export default function CoursePage() {
-  return <TeacherWorkspace />;
-}
+export default function CoursePage() { return <GradingEntry />; }

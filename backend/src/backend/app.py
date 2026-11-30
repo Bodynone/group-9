@@ -1,4 +1,5 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 import json
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
@@ -38,9 +39,13 @@ def create_app(settings: Settings | None = None, provider=None, store: Store | N
         v2_service.recover()
         learning_service.recover()
         app.state.evaluations.recover()
+        classroom_deadlines = asyncio.create_task(app.state.classroom_check_deadlines())
         try:
             yield
         finally:
+            classroom_deadlines.cancel()
+            with suppress(asyncio.CancelledError):
+                await classroom_deadlines
             await app.state.evaluations.close()
             await v2_runner.close()
             await batch_runner.aclose()
@@ -60,6 +65,8 @@ def create_app(settings: Settings | None = None, provider=None, store: Store | N
     install(app, v2_service, v2_runner)
     from .api_learning import install as install_learning
     install_learning(app, learning_service, v2_runner, provider)
+    from .classroom_api import install as install_classroom
+    install_classroom(app, store, provider, settings)
 
     def get(task_id):
         try:

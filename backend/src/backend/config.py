@@ -27,7 +27,7 @@ class Settings:
     def from_env(cls) -> "Settings":
         load_dotenv(ROOT / ".env", override=False)
         return cls(
-            api_key=os.getenv("OPENAI_API_KEY", ""),
+            api_key="" if os.getenv("YUEJIAN_OFFLINE") == "1" else os.getenv("OPENAI_API_KEY", ""),
             base_url=os.getenv("OPENAI_BASE_URL", cls.base_url),
             model=os.getenv("OPENAI_MODEL", cls.model),
             database_path=os.getenv("DATABASE_PATH", str(ROOT / "backend/data/grading.sqlite3")),

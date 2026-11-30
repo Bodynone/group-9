@@ -1,0 +1,47 @@
+name: Verify YueJian
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install package managers
+        run: |
+          pip install uv==0.13.1
+          npm install --global pnpm@11.28.5
+      - name: Check source for literal credentials
+        run: |
+          if git grep -IlE 'ms-[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|sk-[[:alnum:]]{24,}|ghp_[[:alnum:]]{30,}' -- ':!*.pdf' ':!*.mp4'; then
+            exit 1
+          fi
+      - name: Backend tests
+        run: uv run --project backend --locked pytest backend/tests -q
+      - name: Offline classroom simulation
+        run: uv run --project backend --locked python -m backend.classroom_simulation
+      - name: Install frontend dependencies
+        run: pnpm --dir frontend install --frozen-lockfile
+      - name: Frontend static checks and build
+        run: |
+          pnpm --dir frontend typecheck
+          pnpm --dir frontend lint
+          pnpm --dir frontend build
+      - name: Build both service images
+        run: |
+          docker build --target backend .
+          docker build --target frontend .

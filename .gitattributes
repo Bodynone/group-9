@@ -1,3 +1,7 @@
 # Benchmark hashes and Unicode offsets refer to these exact UTF-8/LF bytes.
 samples/benchmark/*.txt text eol=lf
 samples/v2-benchmark/*.txt text eol=lf
+
+# Preserve byte offsets in bundled classroom media.
+backend/src/backend/classroom_media/*.pdf binary
+backend/src/backend/classroom_media/*.mp4 binary
